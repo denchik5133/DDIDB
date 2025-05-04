@@ -101,7 +101,7 @@ function DDIDB.Migration:Register(migration)
     -- Check for duplicate migrations
     for _, existingMigration in ipairs(migrations) do
         if (existingMigration.name == migration.name) then
-            error('Migration with name '' .. migration.name .. '' already exists')
+            error('Migration with name "' .. migration.name .. '" already exists')
             return false
         end
         
@@ -198,7 +198,7 @@ end
 local function runMigration(migration, callback)
     if (not migration.up) then
         if callback then
-            callback(false, 'Migration '' .. migration.name .. '' has no up function')
+            callback(false, 'Migration "' .. migration.name .. '" has no up function')
         end
         return
     end
@@ -218,7 +218,7 @@ local function runMigration(migration, callback)
         success = false
         DDIDB:RollbackTransaction()
         if callback then
-            callback(false, 'Error executing migration '' .. migration.name .. ''')
+            callback(false, 'Error executing migration "' .. migration.name .. '"')
         end
         return
     end
@@ -229,7 +229,7 @@ local function runMigration(migration, callback)
             success = false
             DDIDB:RollbackTransaction()
             if callback then
-                callback(false, 'Error recording migration '' .. migration.name .. ''')
+                callback(false, 'Error recording migration "' .. migration.name .. '"')
             end
             return
         end
@@ -242,7 +242,7 @@ local function runMigration(migration, callback)
                 end
             else
                 if callback then
-                    callback(false, 'Error committing migration '' .. migration.name .. ''')
+                    callback(false, 'Error committing migration "' .. migration.name .. '"')
                 end
             end
         end)
@@ -253,7 +253,7 @@ end
 local function rollbackMigration(migration, callback)
     if (not migration.down) then
         if callback then
-            callback(false, 'Migration '' .. migration.name .. '' has no down function')
+            callback(false, 'Migration "' .. migration.name .. '" has no down function')
         end
         return
     end
@@ -273,7 +273,7 @@ local function rollbackMigration(migration, callback)
         success = false
         DDIDB:RollbackTransaction()
         if callback then
-            callback(false, 'Error executing rollback for '' .. migration.name .. ''')
+            callback(false, 'Error executing rollback for "' .. migration.name .. '"')
         end
         return
     end
@@ -284,7 +284,7 @@ local function rollbackMigration(migration, callback)
             success = false
             DDIDB:RollbackTransaction()
             if callback then
-                callback(false, 'Error removing migration record for '' .. migration.name .. ''')
+                callback(false, 'Error removing migration record for "' .. migration.name .. '"')
             end
             return
         end
@@ -297,7 +297,7 @@ local function rollbackMigration(migration, callback)
                 end
             else
                 if callback then
-                    callback(false, 'Error committing rollback for '' .. migration.name .. ''')
+                    callback(false, 'Error committing rollback for "' .. migration.name .. '"')
                 end
             end
         end)
@@ -344,7 +344,7 @@ function DDIDB.Migration:RunAll(callback)
                 
                 if (not success) then
                     allSuccess = false
-                    table.insert(errors, message or 'Unknown error in migration '' .. migration.name .. ''')
+                    table.insert(errors, message or 'Unknown error in migration "' .. migration.name .. '"')
                     
                     -- Stop on first error
                     if callback then
@@ -395,7 +395,7 @@ function DDIDB.Migration:Rollback(callback)
         -- Roll back the migration
         rollbackMigration(latestMigration, function(success, message)
             if callback then
-                callback(success, success and 'Migration '' .. latestMigration.name .. '' rolled back successfully' or message)
+                callback(success, success and 'Migration "' .. latestMigration.name .. '" rolled back successfully' or message)
             end
         end)
     end)
@@ -448,7 +448,7 @@ function DDIDB.Migration:RollbackTo(version, callback)
                 
                 if (not success) then
                     allSuccess = false
-                    table.insert(errors, message or 'Unknown error in rollback '' .. migration.name .. ''')
+                    table.insert(errors, message or 'Unknown error in rollback "' .. migration.name .. '"')
                     
                     -- Stop on first error
                     if callback then
