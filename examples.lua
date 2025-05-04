@@ -146,7 +146,9 @@ DDIDB.Examples.PlayerSystem = {
                 if (not data.status or data.affected == 0) then
                     -- Not enough money or player doesn't exist
                     DDIDB:RollbackTransaction()
-                    if callback then callback(false, 'Insufficient funds or player not found') end
+                    if callback then
+                        callback(false, 'Insufficient funds or player not found')
+                    end
                     return
                 end
             end
@@ -160,7 +162,10 @@ DDIDB.Examples.PlayerSystem = {
                 if (not data.status or data.affected == 0) then
                     -- Player doesn't exist
                     DDIDB:RollbackTransaction()
-                    if callback then callback(false, 'Recipient not found') end
+
+                    if callback then
+                        callback(false, 'Recipient not found')
+                    end
                     return
                 end
             end
@@ -184,7 +189,7 @@ DDIDB.Examples.PlayerSystem = {
             'money DESC',
             limit or 10,
             function(data)
-                if data.status and data.results then
+                if (data.status and data.results) then
                     callback(data.results)
                 else
                     callback({})
@@ -270,7 +275,9 @@ DDIDB.Examples.InventorySystem = {
             1,
             function(itemData)
                 if (not itemData.status or not itemData.results or not itemData.results[1]) then
-                    if callback then callback(false, 'Item not found') end
+                    if callback then
+                        callback(false, 'Item not found')
+                    end
                     return
                 end
                 
@@ -372,7 +379,7 @@ DDIDB.Examples.InventorySystem = {
                 if (data.status and data.results) then
                     -- Process the data to convert JSON to tables
                     for _, item in ipairs(data.results) do
-                        if item.data and item.data ~= '' then
+                        if (item.data and item.data ~= '') then
                             item.data = util.JSONToTable(item.data)
                         else
                             item.data = {}
@@ -399,13 +406,15 @@ DDIDB.Examples.InventorySystem = {
             1,
             function(data)
                 if (not data.status or not data.results or not data.results[1]) then
-                    if callback then callback(false, 'Item not found') end
+                    if callback then
+                        callback(false, 'Item not found')
+                    end
                     return
                 end
                 
                 local currentQuantity = data.results[1].quantity
                 
-                if currentQuantity <= quantity then
+                if (currentQuantity <= quantity) then
                     -- Remove the entire stack
                     DDIDB:Delete(
                         'inventory',
