@@ -9,6 +9,9 @@
 
 
 
+DDIDB = DDIDB or {}
+DDIDB.Version = '1.0.0'
+
 -- Initialize local variables
 local initialized = false
 local config = {}
@@ -195,7 +198,7 @@ local function processSQLWithParams(sqlQuery, params)
         if (value == nil) then
             return 'NULL'
         elseif (type(value) == 'string') then
-            return ''' .. DDIDB:Escape(value) .. '''
+            return '"' .. DDIDB:Escape(value) .. '"'
         elseif (type(value) == 'boolean') then
             return value and '1' or '0'
         else
@@ -324,7 +327,7 @@ function DDIDB:TableExists(name, callback)
     local tableName = self:TableName(name)
     
     if self:IsMySQL() then
-        local query = 'SHOW TABLES LIKE '' .. tableName .. '''
+        local query = 'SHOW TABLES LIKE "' .. tableName .. '"'
         self:Query(query, nil, function(data)
             local exists = data.results and #data.results > 0
             if callback then callback(exists) end
@@ -332,7 +335,7 @@ function DDIDB:TableExists(name, callback)
             if callback then callback(false) end
         end)
     else
-        local query = 'SELECT name FROM sqlite_master WHERE type='table' AND name='' .. tableName .. '''
+        local query = 'SELECT name FROM sqlite_master WHERE type='table' AND name="' .. tableName .. '"'
         self:Query(query, nil, function(data)
             local exists = data.results and #data.results > 0
             if callback then callback(exists) end
@@ -378,7 +381,7 @@ function DDIDB:AddColumn(tableName, columnName, columnDef, callback)
     -- First check if the column exists
     local checkColumnQuery = ''
     if self:IsMySQL() then
-        checkColumnQuery = 'SHOW COLUMNS FROM ' .. fullTableName .. ' LIKE '' .. columnName .. '''
+        checkColumnQuery = 'SHOW COLUMNS FROM ' .. fullTableName .. ' LIKE "' .. columnName .. '"'
     else
         checkColumnQuery = 'PRAGMA table_info(' .. fullTableName .. ')'
     end
