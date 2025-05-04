@@ -1,14 +1,17 @@
---[[---------------------------------------
-  DDIDB - Examples Module
-  
-  Author: DDI Scripts
-  Version: 1.0.0
-  
-  Examples of using the DDIDB library.
---]]---------------------------------------
+/***
+ *   @script        DDIDB - Examples Module
+ *   @author        DDI Scripts
+ *   @version       1.0.0
+ *   @description   Examples of using the DDIDB library.
+ *   @license       MIT License
+ *   @notes         For feature requests or contributions, please open an issue on GitHub.
+ */
+
+
 
 -- These examples are meant to be referenced and not executed directly.
 -- Copy the relevant parts to your own code as needed.
+
 
 -- Example: Player data system
 DDIDB.Examples = DDIDB.Examples or {}
@@ -18,11 +21,11 @@ DDIDB.Examples.PlayerSystem = {
     -- Initialize the player system
     Init = function()
         -- Create a migration for player table
-        local migration = DDIDB.Migration:Create("create_players_table", 1)
+        local migration = DDIDB.Migration:Create('create_players_table', 1)
         
         -- Define the migration up function (create table)
         migration:SetUp(function()
-            DDIDB:CreateTable("players", [[
+            DDIDB:CreateTable('players', [[
                 id INTEGER PRIMARY KEY AUTO_INCREMENT,
                 steamid VARCHAR(32) NOT NULL UNIQUE,
                 name VARCHAR(64) NOT NULL,
@@ -35,7 +38,7 @@ DDIDB.Examples.PlayerSystem = {
         
         -- Define the migration down function (remove table)
         migration:SetDown(function()
-            DDIDB:Query("DROP TABLE IF EXISTS " .. DDIDB:TableName("players"))
+            DDIDB:Query('DROP TABLE IF EXISTS ' .. DDIDB:TableName('players'))
         end)
         
         -- Register the migration
@@ -50,14 +53,14 @@ DDIDB.Examples.PlayerSystem = {
     -- Get player data by SteamID
     GetPlayerBySteamID = function(steamID, callback)
         DDIDB:Select(
-            "players",
+            'players',
             nil,
-            "steamid = ?",
-            {steamID},
+            'steamid = ?',
+            { steamID },
             nil,
             1,
             function(data)
-                if data.status and data.results and data.results[1] then
+                if (data.status and data.results and data.results[1]) then
                     callback(data.results[1])
                 else
                     callback(nil)
@@ -70,16 +73,16 @@ DDIDB.Examples.PlayerSystem = {
     SavePlayer = function(playerData, callback)
         -- First check if player exists
         DDIDB:Select(
-            "players",
-            {"id"},
-            "steamid = ?",
-            {playerData.steamid},
+            'players',
+            { 'id' },
+            'steamid = ?',
+            { playerData.steamid },
             nil,
             1,
             function(data)
                 playerData.last_seen = os.time()
                 
-                if data.results and data.results[1] then
+                if (data.results and data.results[1]) then
                     -- Player exists, update
                     local id = data.results[1].id
                     
@@ -89,10 +92,10 @@ DDIDB.Examples.PlayerSystem = {
                     updateData.steamid = nil
                     
                     DDIDB:Update(
-                        "players",
+                        'players',
                         updateData,
-                        "id = ?",
-                        {id},
+                        'id = ?',
+                        { id },
                         function(updateResult)
                             if callback then
                                 callback(updateResult.status, id)
@@ -102,7 +105,7 @@ DDIDB.Examples.PlayerSystem = {
                 else
                     -- Player doesn't exist, insert
                     DDIDB:Insert(
-                        "players",
+                        'players',
                         playerData,
                         function(insertResult)
                             if callback then
@@ -118,10 +121,10 @@ DDIDB.Examples.PlayerSystem = {
     -- Update player's money
     UpdateMoney = function(steamID, amount, callback)
         DDIDB:Update(
-            "players",
-            {money = amount},
-            "steamid = ?",
-            {steamID},
+            'players',
+            { money = amount },
+            'steamid = ?',
+            { steamID },
             function(data)
                 if callback then
                     callback(data.status, data.affected > 0)
@@ -137,13 +140,13 @@ DDIDB.Examples.PlayerSystem = {
         
         -- Deduct money from first player
         DDIDB:QueueQuery(
-            "UPDATE " .. DDIDB:TableName("players") .. " SET money = money - ? WHERE steamid = ? AND money >= ?",
-            {amount, fromSteamID, amount},
+            'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money - ? WHERE steamid = ? AND money >= ?',
+            { amount, fromSteamID, amount },
             function(data)
-                if not data.status or data.affected == 0 then
+                if (not data.status or data.affected == 0) then
                     -- Not enough money or player doesn't exist
                     DDIDB:RollbackTransaction()
-                    if callback then callback(false, "Insufficient funds or player not found") end
+                    if callback then callback(false, 'Insufficient funds or player not found') end
                     return
                 end
             end
@@ -151,13 +154,13 @@ DDIDB.Examples.PlayerSystem = {
         
         -- Add money to second player
         DDIDB:QueueQuery(
-            "UPDATE " .. DDIDB:TableName("players") .. " SET money = money + ? WHERE steamid = ?",
-            {amount, toSteamID},
+            'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money + ? WHERE steamid = ?',
+            { amount, toSteamID },
             function(data)
-                if not data.status or data.affected == 0 then
+                if (not data.status or data.affected == 0) then
                     -- Player doesn't exist
                     DDIDB:RollbackTransaction()
-                    if callback then callback(false, "Recipient not found") end
+                    if callback then callback(false, 'Recipient not found') end
                     return
                 end
             end
@@ -166,7 +169,7 @@ DDIDB.Examples.PlayerSystem = {
         -- Commit the transaction
         DDIDB:CommitTransaction(function(success)
             if callback then
-                callback(success, success and "Money transferred successfully" or "Transaction failed")
+                callback(success, success and 'Money transferred successfully' or 'Transaction failed')
             end
         end)
     end,
@@ -174,11 +177,11 @@ DDIDB.Examples.PlayerSystem = {
     -- Get top players by money
     GetTopPlayers = function(limit, callback)
         DDIDB:Select(
-            "players",
-            {"id", "steamid", "name", "money", "level"},
+            'players',
+            { 'id', 'steamid', 'name', 'money', 'level' },
             nil,
             nil,
-            "money DESC",
+            'money DESC',
             limit or 10,
             function(data)
                 if data.status and data.results then
@@ -196,12 +199,12 @@ DDIDB.Examples.InventorySystem = {
     -- Initialize the inventory system
     Init = function()
         -- Create migrations for items and inventory tables
-        local itemsMigration = DDIDB.Migration:Create("create_items_table", 1)
-        local inventoryMigration = DDIDB.Migration:Create("create_inventory_table", 2)
+        local itemsMigration = DDIDB.Migration:Create('create_items_table', 1)
+        local inventoryMigration = DDIDB.Migration:Create('create_inventory_table', 2)
         
         -- Items table
         itemsMigration:SetUp(function()
-            DDIDB:CreateTable("items", [[
+            DDIDB:CreateTable('items', [[
                 id INTEGER PRIMARY KEY AUTO_INCREMENT,
                 name VARCHAR(64) NOT NULL,
                 description TEXT,
@@ -212,24 +215,24 @@ DDIDB.Examples.InventorySystem = {
         end)
         
         itemsMigration:SetDown(function()
-            DDIDB:Query("DROP TABLE IF EXISTS " .. DDIDB:TableName("items"))
+            DDIDB:Query('DROP TABLE IF EXISTS ' .. DDIDB:TableName('items'))
         end)
         
         -- Inventory table
         inventoryMigration:SetUp(function()
-            DDIDB:CreateTable("inventory", [[
+            DDIDB:CreateTable('inventory', [[
                 id INTEGER PRIMARY KEY AUTO_INCREMENT,
                 player_id INTEGER NOT NULL,
                 item_id INTEGER NOT NULL,
                 quantity INTEGER NOT NULL DEFAULT 1,
                 data TEXT,
-                FOREIGN KEY (player_id) REFERENCES ]] .. DDIDB:TableName("players") .. [[ (id) ON DELETE CASCADE,
-                FOREIGN KEY (item_id) REFERENCES ]] .. DDIDB:TableName("items") .. [[ (id) ON DELETE CASCADE
+                FOREIGN KEY (player_id) REFERENCES ]] .. DDIDB:TableName('players') .. [[ (id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES ]] .. DDIDB:TableName('items') .. [[ (id) ON DELETE CASCADE
             ]])
         end)
         
         inventoryMigration:SetDown(function()
-            DDIDB:Query("DROP TABLE IF EXISTS " .. DDIDB:TableName("inventory"))
+            DDIDB:Query('DROP TABLE IF EXISTS ' .. DDIDB:TableName('inventory'))
         end)
         
         -- Register migrations
@@ -245,7 +248,7 @@ DDIDB.Examples.InventorySystem = {
     -- Add an item to the items table
     AddItemType = function(itemData, callback)
         DDIDB:Insert(
-            "items",
+            'items',
             itemData,
             function(data)
                 if callback then
@@ -259,15 +262,15 @@ DDIDB.Examples.InventorySystem = {
     GiveItem = function(playerID, itemID, quantity, data, callback)
         -- Check if the item is stackable
         DDIDB:Select(
-            "items",
-            {"stackable"},
-            "id = ?",
-            {itemID},
+            'items',
+            { 'stackable' },
+            'id = ?',
+            { itemID },
             nil,
             1,
             function(itemData)
-                if not itemData.status or not itemData.results or not itemData.results[1] then
-                    if callback then callback(false, "Item not found") end
+                if (not itemData.status or not itemData.results or not itemData.results[1]) then
+                    if callback then callback(false, 'Item not found') end
                     return
                 end
                 
@@ -276,23 +279,23 @@ DDIDB.Examples.InventorySystem = {
                 if isStackable then
                     -- Check if player already has this item
                     DDIDB:Select(
-                        "inventory",
-                        {"id", "quantity"},
-                        "player_id = ? AND item_id = ?",
-                        {playerID, itemID},
+                        'inventory',
+                        { 'id', 'quantity' },
+                        'player_id = ? AND item_id = ?',
+                        { playerID, itemID },
                         nil,
                         1,
                         function(inventoryData)
-                            if inventoryData.status and inventoryData.results and inventoryData.results[1] then
+                            if (inventoryData.status and inventoryData.results and inventoryData.results[1]) then
                                 -- Update existing stack
                                 local invID = inventoryData.results[1].id
                                 local newQuantity = inventoryData.results[1].quantity + quantity
                                 
                                 DDIDB:Update(
-                                    "inventory",
-                                    {quantity = newQuantity},
-                                    "id = ?",
-                                    {invID},
+                                    'inventory',
+                                    { quantity = newQuantity },
+                                    'id = ?',
+                                    { invID },
                                     function(updateData)
                                         if callback then
                                             callback(updateData.status, invID)
@@ -302,7 +305,7 @@ DDIDB.Examples.InventorySystem = {
                             else
                                 -- Add new item
                                 DDIDB:Insert(
-                                    "inventory",
+                                    'inventory',
                                     {
                                         player_id = playerID,
                                         item_id = itemID,
@@ -337,8 +340,8 @@ DDIDB.Examples.InventorySystem = {
                     local insertedIDs = {}
                     for _, entry in ipairs(entries) do
                         DDIDB:QueueQuery(
-                            "INSERT INTO " .. DDIDB:TableName("inventory") .. " (player_id, item_id, quantity, data) VALUES (?, ?, ?, ?)",
-                            {entry.player_id, entry.item_id, entry.quantity, entry.data},
+                            'INSERT INTO ' .. DDIDB:TableName('inventory') .. ' (player_id, item_id, quantity, data) VALUES (?, ?, ?, ?)',
+                            { entry.player_id, entry.item_id, entry.quantity, entry.data },
                             function(insertData)
                                 if insertData.status then
                                     table.insert(insertedIDs, insertData.lastID)
@@ -360,16 +363,16 @@ DDIDB.Examples.InventorySystem = {
     -- Get player's inventory
     GetInventory = function(playerID, callback)
         DDIDB:Query(
-            "SELECT i.id, i.player_id, i.item_id, i.quantity, i.data, t.name, t.description, t.type, t.value, t.stackable " .. 
-            "FROM " .. DDIDB:TableName("inventory") .. " i " .. 
-            "JOIN " .. DDIDB:TableName("items") .. " t ON i.item_id = t.id " .. 
-            "WHERE i.player_id = ?",
-            {playerID},
+            'SELECT i.id, i.player_id, i.item_id, i.quantity, i.data, t.name, t.description, t.type, t.value, t.stackable ' .. 
+            'FROM ' .. DDIDB:TableName('inventory') .. ' i ' .. 
+            'JOIN ' .. DDIDB:TableName('items') .. ' t ON i.item_id = t.id ' .. 
+            'WHERE i.player_id = ?',
+            { playerID },
             function(data)
-                if data.status and data.results then
+                if (data.status and data.results) then
                     -- Process the data to convert JSON to tables
                     for _, item in ipairs(data.results) do
-                        if item.data and item.data ~= "" then
+                        if item.data and item.data ~= '' then
                             item.data = util.JSONToTable(item.data)
                         else
                             item.data = {}
@@ -388,15 +391,15 @@ DDIDB.Examples.InventorySystem = {
     RemoveItem = function(inventoryID, quantity, callback)
         -- Get current quantity
         DDIDB:Select(
-            "inventory",
-            {"quantity"},
-            "id = ?",
-            {inventoryID},
+            'inventory',
+            { 'quantity' },
+            'id = ?',
+            { inventoryID },
             nil,
             1,
             function(data)
-                if not data.status or not data.results or not data.results[1] then
-                    if callback then callback(false, "Item not found") end
+                if (not data.status or not data.results or not data.results[1]) then
+                    if callback then callback(false, 'Item not found') end
                     return
                 end
                 
@@ -405,9 +408,9 @@ DDIDB.Examples.InventorySystem = {
                 if currentQuantity <= quantity then
                     -- Remove the entire stack
                     DDIDB:Delete(
-                        "inventory",
-                        "id = ?",
-                        {inventoryID},
+                        'inventory',
+                        'id = ?',
+                        { inventoryID },
                         function(deleteData)
                             if callback then
                                 callback(deleteData.status, 0)
@@ -417,10 +420,10 @@ DDIDB.Examples.InventorySystem = {
                 else
                     -- Update the quantity
                     DDIDB:Update(
-                        "inventory",
-                        {quantity = currentQuantity - quantity},
-                        "id = ?",
-                        {inventoryID},
+                        'inventory',
+                        { quantity = currentQuantity - quantity },
+                        'id = ?',
+                        { inventoryID },
                         function(updateData)
                             if callback then
                                 callback(updateData.status, currentQuantity - quantity)
