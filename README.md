@@ -5,7 +5,7 @@
 
 A comprehensive database abstraction layer for Garry's Mod that provides a unified interface for SQLite and MySQL databases. Unlike other solutions, DDIDB offers a modern API with support for transactions, migrations, and asynchronous queries.
 
-![DDIDB Banner](https://i.imgur.com/iJsPcRy.png)
+![DDI Banner](https://i.imgur.com/iJsPcRy.png)
 
 ## Features
 
@@ -21,13 +21,7 @@ A comprehensive database abstraction layer for Garry's Mod that provides a unifi
 
 ## Installation
 
-### Option 1: Git Clone
-
-```bash
-git clone https://github.com/your-username/ddidb.git lua/ddidb
-```
-
-### Option 2: Manual Installation
+### Option: Manual Installation
 
 1. Download this repository as a ZIP file
 2. Extract the files to your server's `lua/` directory
@@ -39,13 +33,13 @@ git clone https://github.com/your-username/ddidb.git lua/ddidb
 -- Initialize with SQLite
 DDIDB:Initialize({
     Enable = false,       -- Use SQLite
-    Prefix = "myserver_", -- Table prefix
+    Prefix = 'myserver_', -- Table prefix
     Debug = true          -- Enable debug output
 })
 
 -- Create a table
 DDIDB:CreateTable(
-    "players", -- Table name (will be prefixed)
+    'players', -- Table name (will be prefixed)
     [[
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         steamid VARCHAR(32) NOT NULL,
@@ -54,36 +48,36 @@ DDIDB:CreateTable(
     ]],
     function(success)
         if success then
-            print("Table created!")
+            print('Table created!')
         end
     end
 )
 
 -- Insert data
 DDIDB:Insert(
-    "players",
+    'players',
     {
-        steamid = "STEAM_0:1:12345678",
-        name = "Example Player",
+        steamid = 'STEAM_0:1:12345678',
+        name = 'Example Player',
         money = 1000
     },
     function(data)
-        print("Player added with ID: " .. data.lastID)
+        print('Player added with ID: ' .. data.lastID)
     end
 )
 
 -- Select data
 DDIDB:Select(
-    "players",
-    {"id", "name"},
-    "money > ?",
-    {500},
-    "name ASC",
+    'players',
+    { 'id', 'name' },
+    'money > ?',
+    { 500 },
+    'name ASC',
     10,
     function(data)
         if data.results then
             for _, player in ipairs(data.results) do
-                print(player.id .. ": " .. player.name)
+                print(player.id .. ': ' .. player.name)
             end
         end
     end
@@ -97,7 +91,7 @@ DDIDB:Select(
 ```lua
 DDIDB:Initialize({
     Enable = false,       -- Use SQLite
-    Prefix = "myserver_", -- Table prefix
+    Prefix = 'myserver_', -- Table prefix
     Debug = true          -- Enable debug output
 })
 ```
@@ -107,12 +101,12 @@ DDIDB:Initialize({
 ```lua
 DDIDB:Initialize({
     Enable = true,           -- Use MySQL
-    Host = "localhost",      -- Database host
+    Host = 'localhost',      -- Database host
     Port = 3306,             -- Database port
-    User = "gmod_user",      -- Database username
-    Password = "mypassword", -- Database password
-    Database = "my_server",  -- Database name
-    Prefix = "gm_",          -- Table prefix
+    User = 'gmod_user',      -- Database username
+    Password = 'mypassword', -- Database password
+    Database = 'my_server',  -- Database name
+    Prefix = 'gm_',          -- Table prefix
     Debug = true,            -- Enable debug output
     AutoReconnect = true     -- Auto reconnect on connection loss
 })
@@ -192,11 +186,11 @@ The migration system allows you to version your database schema and make changes
 
 ```lua
 -- Create a migration
-local migration = DDIDB.Migration:Create("create_players_table", 1)
+local migration = DDIDB.Migration:Create('create_players_table', 1)
 
 -- Set up function
 migration:SetUp(function()
-    DDIDB:CreateTable("players", [[
+    DDIDB:CreateTable('players', [[
         id INTEGER PRIMARY KEY AUTO_INCREMENT,
         steamid VARCHAR(32) NOT NULL,
         name VARCHAR(64) NOT NULL,
@@ -206,7 +200,7 @@ end)
 
 -- Set down function (optional)
 migration:SetDown(function()
-    DDIDB:Query("DROP TABLE IF EXISTS " .. DDIDB:TableName("players"))
+    DDIDB:Query('DROP TABLE IF EXISTS ' .. DDIDB:TableName('players'))
 end)
 
 -- Register the migration
@@ -215,9 +209,9 @@ DDIDB.Migration:Register(migration)
 -- Run all pending migrations
 DDIDB.Migration:RunAll(function(success)
     if success then
-        print("All migrations applied successfully")
+        print('All migrations applied successfully')
     else
-        print("Migration failed")
+        print('Migration failed')
     end
 end)
 ```
@@ -232,25 +226,25 @@ DDIDB:BeginTransaction()
 
 -- Add money to one player
 DDIDB:QueueQuery(
-    "UPDATE " .. DDIDB:TableName("players") .. " SET money = money + ? WHERE id = ?",
+    'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money + ? WHERE id = ?',
     {500, 1},
     function(data)
-        print("Player 1 money updated")
+        print('Player 1 money updated')
     end
 )
 
 -- Remove money from another player
 DDIDB:QueueQuery(
-    "UPDATE " .. DDIDB:TableName("players") .. " SET money = money - ? WHERE id = ?",
+    'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money - ? WHERE id = ?',
     {500, 2},
     function(data)
-        print("Player 2 money updated")
+        print('Player 2 money updated')
     end
 )
 
 -- Commit the transaction
 DDIDB:CommitTransaction(function()
-    print("Transaction completed successfully")
+    print('Transaction completed successfully')
 end)
 
 -- In case of error, you can rollback:
