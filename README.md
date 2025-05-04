@@ -212,7 +212,7 @@ DDIDB:BeginTransaction()
 -- Add money to one player
 DDIDB:QueueQuery(
     'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money + ? WHERE id = ?',
-    {500, 1},
+    { 500, 1 },
     function(data)
         print('Player 1 money updated')
     end
@@ -221,7 +221,7 @@ DDIDB:QueueQuery(
 -- Remove money from another player
 DDIDB:QueueQuery(
     'UPDATE ' .. DDIDB:TableName('players') .. ' SET money = money - ? WHERE id = ?',
-    {500, 2},
+    { 500, 2 },
     function(data)
         print('Player 2 money updated')
     end
