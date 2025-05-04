@@ -165,21 +165,6 @@ See the `examples.lua` file for more detailed examples, including:
 - Using migrations
 - Working with transactions
 
-## Comparison with MySQLite
-
-| Feature | DDIDB | MySQLite |
-|---------|-------|----------|
-| SQLite/MySQL Support | ✅ | ✅ |
-| Prepared Statements | ✅ | ✅ |
-| Transactions | ✅ (with nesting) | ✅ (basic) |
-| Migration System | ✅ | ❌ |
-| Auto-reconnect | ✅ | ❌ |
-| Detailed Error Handling | ✅ | ❌ |
-| Helper CRUD Functions | ✅ | ❌ |
-| Debug Logging | ✅ | ❌ |
-| Table Schema Management | ✅ | ❌ |
-| Consistent Parameter Pattern | ✅ | ❌ |
-
 ## Migration System
 
 The migration system allows you to version your database schema and make changes incrementally while keeping track of the current state.
