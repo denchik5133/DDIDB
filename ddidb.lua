@@ -25,16 +25,113 @@ local tmysql_available = false
 local mysql_module = nil
 local db_connection = nil
 
--- Check for MySQL modules
-pcall(function() require('mysqloo') mysqloo_available = true end)
-pcall(function() require('tmysql4') tmysql_available = true end)
-
 -- Log function for debug output
 local function log(message)
     if logEnabled then
         print('[DDIDB] ' .. message)
     end
 end
+
+-- Function to check for available MySQL modules
+local function checkMySQLModules()
+    -- Reset availability flags
+    mysqloo_available = false
+    tmysql_available = false
+    
+    -- Check system information for appropriate module selection
+    local IsWindows = system.IsWindows()
+    local IsLinux = system.IsLinux()
+    local arch = jit.arch
+    
+    -- Determine appropriate module filenames based on OS and architecture
+    local _windows = (IsWindows and (arch == 'x64' and 'win64' or 'win32'))
+    local _linux = (IsLinux and (arch == 'x64' and 'linux64' or 'linux'))
+    local _filename_mysqloo = 'gmsv_mysqloo_' .. (_windows or _linux)
+    local _filename_tmysql4 = 'gmsv_tmysql4_' .. (_windows or _linux)
+    
+    -- Check if modules exist in the binary directory
+    local has_mysqloo_bin = file.Exists('bin/' .. _filename_mysqloo .. '.dll', 'LUA')
+    local has_tmysql4_bin = file.Exists('bin/' .. _filename_tmysql4 .. '.dll', 'LUA')
+    
+    log('Checking for MySQL modules')
+    
+    if config.PreferredModule == 'mysqloo' then
+        -- Try to load MySQLOO first (preferred)
+        if has_mysqloo_bin then
+            log('Found MySQLOO binary')
+            mysqloo_available = pcall(function() require('mysqloo') end)
+            if mysqloo_available then
+                log('MySQLOO module loaded successfully')
+            else
+                log('Failed to load MySQLOO module, trying TMySQL4')
+                -- Try TMySQL as fallback
+                if has_tmysql4_bin then
+                    tmysql_available = pcall(function() require('tmysql4') end)
+                    if tmysql_available then
+                        log('TMySQL4 module loaded successfully as fallback')
+                    else
+                        log('Failed to load TMySQL4 module')
+                    end
+                end
+            end
+        else
+            log('MySQLOO binary not found, trying TMySQL4')
+            -- Try TMySQL as fallback
+            if has_tmysql4_bin then
+                tmysql_available = pcall(function() require('tmysql4') end)
+                if tmysql_available then
+                    log('TMySQL4 module loaded successfully')
+                else
+                    log('Failed to load TMySQL4 module')
+                end
+            end
+        end
+    else
+        -- Try to load TMySQL4 first (preferred)
+        if has_tmysql4_bin then
+            log('Found TMySQL4 binary')
+            tmysql_available = pcall(function() require('tmysql4') end)
+            if tmysql_available then
+                log('TMySQL4 module loaded successfully')
+            else
+                log('Failed to load TMySQL4 module, trying MySQLOO')
+                -- Try MySQLOO as fallback
+                if has_mysqloo_bin then
+                    mysqloo_available = pcall(function() require('mysqloo') end)
+                    if mysqloo_available then
+                        log('MySQLOO module loaded successfully as fallback')
+                    else
+                        log('Failed to load MySQLOO module')
+                    end
+                end
+            end
+        else
+            log('TMySQL4 binary not found, trying MySQLOO')
+            -- Try MySQLOO as fallback
+            if has_mysqloo_bin then
+                mysqloo_available = pcall(function() require('mysqloo') end)
+                if mysqloo_available then
+                    log('MySQLOO module loaded successfully')
+                else
+                    log('Failed to load MySQLOO module')
+                end
+            end
+        end
+    end
+    
+    -- If neither module is available but binaries exist, log error
+    if (not mysqloo_available and not tmysql_available) then
+        if (has_mysqloo_bin or has_tmysql4_bin) then
+            log('Error: MySQL modules found but could not be loaded')
+        else
+            log('No MySQL modules found in binary directory')
+        end
+    end
+    
+    return mysqloo_available or tmysql_available
+end
+checkMySQLModules()
+
 
 -- Error handler function
 local function handleError(errorMessage, query, errorCallback)
@@ -162,7 +259,7 @@ end
 
 -- Get table name with prefix
 function DDIDB:TableName(name)
-    return config.Prefix .. name
+    return name
 end
 
 -- Escape a string for SQL
@@ -335,7 +432,7 @@ function DDIDB:TableExists(name, callback)
             if callback then callback(false) end
         end)
     else
-        local query = 'SELECT name FROM sqlite_master WHERE type='table' AND name="' .. tableName .. '"'
+        local query = 'SELECT name FROM sqlite_master WHERE type="table" AND name="' .. tableName .. '"'
         self:Query(query, nil, function(data)
             local exists = data.results and #data.results > 0
             if callback then callback(exists) end
@@ -691,3 +788,5 @@ end
 function DDIDB:RawQuery(query, callback, errorCallback)
     return self:Query(query, nil, callback, errorCallback)
 end
+
+return DDIDB
