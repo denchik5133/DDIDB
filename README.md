@@ -249,13 +249,3 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## License
 
 Distributed under the MIT License. See `LICENSE` for more information.
-
-## Acknowledgements
-
-- [Garry's Mod](https://gmod.facepunch.com/)
-- [MySQLOO](https://github.com/FredyH/MySQLOO)
-- [tmysql4](https://github.com/SuperiorServers/gm_tmysql4)
-
----
-
-Developed by DDI Scripts. Created specifically for Garry's Mod role-playing servers and game mode developers.
