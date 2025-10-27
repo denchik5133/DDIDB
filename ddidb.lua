@@ -10,7 +10,7 @@
 
 
 DDIDB = DDIDB or {}
-DDIDB.Version = '1.0.0'
+DDIDB.Version = '1.0.1'
 
 -- Initialize local variables
 local initialized = false
@@ -55,18 +55,24 @@ local function checkMySQLModules()
     
     log('Checking for MySQL modules')
     
-    if config.PreferredModule == 'mysqloo' then
+    if (config.PreferredModule == 'mysqloo') then
         -- Try to load MySQLOO first (preferred)
         if has_mysqloo_bin then
             log('Found MySQLOO binary')
-            mysqloo_available = pcall(function() require('mysqloo') end)
+            mysqloo_available = pcall(function()
+                require('mysqloo')
+            end)
+
             if mysqloo_available then
                 log('MySQLOO module loaded successfully')
             else
                 log('Failed to load MySQLOO module, trying TMySQL4')
                 -- Try TMySQL as fallback
                 if has_tmysql4_bin then
-                    tmysql_available = pcall(function() require('tmysql4') end)
+                    tmysql_available = pcall(function()
+                        require('tmysql4')
+                    end)
+
                     if tmysql_available then
                         log('TMySQL4 module loaded successfully as fallback')
                     else
@@ -78,7 +84,10 @@ local function checkMySQLModules()
             log('MySQLOO binary not found, trying TMySQL4')
             -- Try TMySQL as fallback
             if has_tmysql4_bin then
-                tmysql_available = pcall(function() require('tmysql4') end)
+                tmysql_available = pcall(function()
+                    require('tmysql4')
+                end)
+
                 if tmysql_available then
                     log('TMySQL4 module loaded successfully')
                 else
@@ -90,14 +99,20 @@ local function checkMySQLModules()
         -- Try to load TMySQL4 first (preferred)
         if has_tmysql4_bin then
             log('Found TMySQL4 binary')
-            tmysql_available = pcall(function() require('tmysql4') end)
+            tmysql_available = pcall(function()
+                require('tmysql4')
+            end)
+
             if tmysql_available then
                 log('TMySQL4 module loaded successfully')
             else
                 log('Failed to load TMySQL4 module, trying MySQLOO')
                 -- Try MySQLOO as fallback
                 if has_mysqloo_bin then
-                    mysqloo_available = pcall(function() require('mysqloo') end)
+                    mysqloo_available = pcall(function()
+                        require('mysqloo')
+                    end)
+
                     if mysqloo_available then
                         log('MySQLOO module loaded successfully as fallback')
                     else
@@ -109,7 +124,10 @@ local function checkMySQLModules()
             log('TMySQL4 binary not found, trying MySQLOO')
             -- Try MySQLOO as fallback
             if has_mysqloo_bin then
-                mysqloo_available = pcall(function() require('mysqloo') end)
+                mysqloo_available = pcall(function()
+                    require('mysqloo')
+                end)
+
                 if mysqloo_available then
                     log('MySQLOO module loaded successfully')
                 else
@@ -164,6 +182,14 @@ function DDIDB:Initialize(cfg)
         -- MySQL
         log('Using MySQL database')
         
+        -- Check for available modules first
+        if (not checkMySQLModules()) then
+            log('No MySQL modules available, falling back to SQLite')
+            config.Enable = false
+            initialized = true
+            return true
+        end
+        
         -- Choose MySQL module
         if mysqloo_available then
             mysql_module = 'mysqloo'
@@ -178,11 +204,14 @@ function DDIDB:Initialize(cfg)
                 config.Port or 3306
             )
             
+            -- IMPORTANT: Setting initialized = false before connecting
+            initialized = false
+            
             -- Set up connection callbacks
             db_connection.onConnected = function()
                 log('Successfully connected to MySQL database!')
                 reconnectAttempts = 0
-                initialized = true
+                initialized = true  -- We install it only HERE after successful connection.
             end
             
             db_connection.onConnectionFailed = function(_, err)
@@ -194,13 +223,19 @@ function DDIDB:Initialize(cfg)
                     reconnectAttempts = reconnectAttempts + 1
                     log('Attempting to reconnect (' .. reconnectAttempts .. '/' .. maxReconnectAttempts .. ')')
                     timer.Simple(math.min(reconnectAttempts * 5, 30), function()
-                        db_connection:connect()
+                        if IsValid(db_connection) then
+                            db_connection:connect()
+                        end
                     end)
                 end
             end
             
             -- Start connection
             db_connection:connect()
+            
+            -- We return true because the initialization process has started.
+            -- But the actual connection will happen asynchronously.
+            return true
             
         elseif tmysql_available then
             mysql_module = 'tmysql4'
@@ -223,6 +258,7 @@ function DDIDB:Initialize(cfg)
                 db_connection = result
                 initialized = true
                 reconnectAttempts = 0
+                return true
             else
                 initialized = false
                 handleError('TMySQL4 connection failed: ' .. (result or 'Unknown error'))
@@ -235,6 +271,8 @@ function DDIDB:Initialize(cfg)
                         DDIDB:Initialize(config)
                     end)
                 end
+                
+                return false
             end
         else
             -- No MySQL module available, fall back to SQLite
@@ -247,9 +285,49 @@ function DDIDB:Initialize(cfg)
     if (not config.Enable) then
         log('Using SQLite database')
         initialized = true
+        return true
     end
     
+    return false
+end
+
+-- Check if database is connected and ready
+function DDIDB:IsConnected()
     return initialized
+end
+
+-- Wait for database connection (with callback)
+function DDIDB:WaitForConnection(callback, timeout)
+    timeout = timeout or 60
+    local startTime = SysTime()
+    local timerName = 'DDIDB_WaitConnection_' .. math.random(1000000)
+    local lastLogTime = 0
+    
+    timer.Create(timerName, 0.5, timeout * 2, function()
+        local elapsed = SysTime() - startTime
+        
+        -- We log the progress every 5 seconds
+        if (elapsed - lastLogTime >= 5) then
+            lastLogTime = elapsed
+            if (not initialized) then
+                log(string.format('Waiting for connection... (%.0f/%.0f seconds)\n', elapsed, timeout))
+            end
+        end
+        
+        if initialized then
+            timer.Remove(timerName)
+            log(string.format('Connection is set for %.1f seconds\n', elapsed))
+            if callback then
+                callback(true)
+            end
+        elseif (elapsed >= timeout) then
+            timer.Remove(timerName)
+            log(string.format('Waiting time exceeded (%.0f seconds)\n', timeout))
+            if callback then
+                callback(false)
+            end
+        end
+    end)
 end
 
 -- Check if using MySQL
@@ -328,7 +406,7 @@ function DDIDB:Query(sqlQuery, params, callback, errorCallback)
     
     -- Execute the query based on database type
     if self:IsMySQL() then
-        if mysql_module == 'mysqloo' and db_connection then
+        if (mysql_module == 'mysqloo' and db_connection) then
             local query = db_connection:query(processedQuery)
             
             query.onSuccess = function(_, data)
@@ -350,7 +428,7 @@ function DDIDB:Query(sqlQuery, params, callback, errorCallback)
             query:start()
             return true
             
-        elseif mysql_module == 'tmysql4' and db_connection then
+        elseif (mysql_module == 'tmysql4' and db_connection) then
             db_connection:Query(processedQuery, function(_, status, data, lastID, affected, err)
                 if status then
                     if callback then
@@ -375,7 +453,12 @@ function DDIDB:Query(sqlQuery, params, callback, errorCallback)
         local success, result = pcall(function()
             if processedQuery:match('^BEGIN') or processedQuery:match('^COMMIT') or processedQuery:match('^ROLLBACK') then
                 sql.Query(processedQuery)
-                return { status = true, affected = 0, lastID = 0, results = {} }
+                return {
+                    status = true,
+                    affected = 0,
+                    lastID = 0,
+                    results = {}
+                }
             else
                 local queryResult = sql.Query(processedQuery)
                 local queryError = sql.LastError()
@@ -427,17 +510,25 @@ function DDIDB:TableExists(name, callback)
         local query = 'SHOW TABLES LIKE "' .. tableName .. '"'
         self:Query(query, nil, function(data)
             local exists = data.results and #data.results > 0
-            if callback then callback(exists) end
+            if callback then
+                callback(exists)
+            end
         end, function(err)
-            if callback then callback(false) end
+            if callback then
+                callback(false)
+            end
         end)
     else
         local query = 'SELECT name FROM sqlite_master WHERE type="table" AND name="' .. tableName .. '"'
         self:Query(query, nil, function(data)
             local exists = data.results and #data.results > 0
-            if callback then callback(exists) end
+            if callback then
+                callback(exists)
+            end
         end, function(err)
-            if callback then callback(false) end
+            if callback then
+                callback(false)
+            end
         end)
     end
 end
@@ -465,9 +556,13 @@ function DDIDB:CreateTable(name, schema, callback)
     local query = 'CREATE TABLE IF NOT EXISTS ' .. tableName .. ' (' .. finalSchema .. ')'
     
     self:Query(query, nil, function(data)
-        if callback then callback(data.status) end
+        if callback then
+            callback(data.status)
+        end
     end, function(err)
-        if callback then callback(false) end
+        if callback then
+            callback(false)
+        end
     end)
 end
 
@@ -516,15 +611,23 @@ function DDIDB:AddColumn(tableName, columnName, columnDef, callback)
             
             local query = 'ALTER TABLE ' .. fullTableName .. ' ADD COLUMN ' .. columnName .. ' ' .. finalColumnDef
             self:Query(query, nil, function(alterData)
-                if callback then callback(alterData.status) end
+                if callback then
+                    callback(alterData.status)
+                end
             end, function(err)
-                if callback then callback(false) end
+                if callback then
+                    callback(false)
+                end
             end)
         else
-            if callback then callback(true) end -- Column already exists
+            if callback then
+                callback(true)
+            end -- Column already exists
         end
     end, function(err)
-        if callback then callback(false) end
+        if callback then
+            callback(false)
+        end
     end)
 end
 
@@ -630,14 +733,21 @@ function DDIDB:Count(tableName, whereClause, whereParams, callback, errorCallbac
     end
     
     return self:Query(query, whereParams, function(data)
-        if data.status and data.results and data.results[1] then
+        if (data.status and data.results and data.results[1]) then
             local countResult = {
                 status = true,
                 count = tonumber(data.results[1].count) or 0
             }
-            if callback then callback(countResult) end
+            if callback then
+                callback(countResult)
+            end
         else
-            if callback then callback({ status = false, count = 0 }) end
+            if callback then
+                callback({
+                    status = false,
+                    count = 0
+                })
+            end
         end
     end, errorCallback)
 end
@@ -646,22 +756,17 @@ end
 function DDIDB:FindByID(tableName, id, idColumn, callback, errorCallback)
     idColumn = idColumn or 'id'
     
-    return self:Select(
-        tableName,
-        nil,
-        idColumn .. ' = ?',
-        { id },
-        nil,
-        1,
-        function(data)
-            if (data.status and data.results and data.results[1]) then
-                if callback then callback(data.results[1]) end
-            else
-                if callback then callback(nil) end
+    return self:Select(tableName, nil, idColumn .. ' = ?', { id }, nil, 1, function(data)
+        if (data.status and data.results and data.results[1]) then
+            if callback then
+                callback(data.results[1])
             end
-        end,
-        errorCallback
-    )
+        else
+            if callback then
+                callback(nil)
+            end
+        end
+    end, errorCallback)
 end
 
 -- Begin a transaction
@@ -683,7 +788,9 @@ end
 function DDIDB:CommitTransaction(callback)
     if (not inTransaction) then
         log('No transaction in progress')
-        if callback then callback(false) end
+        if callback then
+            callback(false)
+        end
         return false
     end
     
@@ -696,7 +803,9 @@ function DDIDB:CommitTransaction(callback)
         inTransaction = false
         return self:Query('COMMIT', nil, function(data)
             log('Empty transaction committed')
-            if callback then callback(true) end
+            if callback then
+                callback(true)
+            end
         end)
     end
     
@@ -711,13 +820,15 @@ function DDIDB:CommitTransaction(callback)
             end
             
             -- If all queries complete, commit the transaction
-            if completedQueries == #transactionQueue then
+            if (completedQueries == #transactionQueue) then
                 inTransaction = false
                 transactionQueue = {}
                 
                 self:Query('COMMIT', nil, function(commitData)
                     log('Transaction committed with ' .. completedQueries .. ' queries')
-                    if callback then callback(allSuccess, results) end
+                    if callback then
+                        callback(allSuccess, results)
+                    end
                 end)
             end
         end, function(err)
@@ -729,19 +840,23 @@ function DDIDB:CommitTransaction(callback)
             end
             
             -- If all queries complete, check if we should commit or rollback
-            if completedQueries == #transactionQueue then
+            if (completedQueries == #transactionQueue) then
                 inTransaction = false
                 transactionQueue = {}
                 
                 if allSuccess then
                     self:Query('COMMIT', nil, function()
                         log('Transaction committed despite errors')
-                        if callback then callback(false, results) end
+                        if callback then
+                            callback(false, results)
+                        end
                     end)
                 else
                     self:Query('ROLLBACK', nil, function()
                         log('Transaction rolled back due to errors')
-                        if callback then callback(false, results) end
+                        if callback then
+                            callback(false, results)
+                        end
                     end)
                 end
             end
