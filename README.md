@@ -1,8 +1,5 @@
 # DDIDB - Advanced Database for Garry's Mod
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![GMod Workshop](https://img.shields.io/badge/GMod-Workshop-blue.svg)](https://gmod.facepunch.com/)
-
 A comprehensive database abstraction layer for Garry's Mod that provides a unified interface for SQLite and MySQL databases. Unlike other solutions, DDIDB offers a modern API with support for transactions, migrations, and asynchronous queries.
 
 ## Features
