@@ -1,7 +1,7 @@
 /***
  *   @script        DDIDB
  *   @author        DDI Scripts
- *   @version       1.0.0
+ *   @version       1.1.0
  *   @description   Core functionality for the DDIDB library.
  *   @license       MIT License
  *   @notes         For feature requests or contributions, please open an issue on GitHub.
@@ -9,14 +9,16 @@
 
 
 
-DDIDB = DDIDB or {}
-DDIDB.Version = '1.0.1'
+DDIDB = DDIDB or { }
+DDIDB.Version = '1.1.0'
 
--- Initialize local variables
+-- DDIDB is an independently configured database library. The host addon must
+-- call DDIDB:Initialize(config) before using database helpers.
 local initialized = false
-local config = {}
+local config = { }
 local inTransaction = false
-local transactionQueue = {}
+local transactionQueue = { }
+local deferredQueryQueue = { }
 local logEnabled = false
 local reconnectAttempts = 0
 local maxReconnectAttempts = 5
@@ -24,12 +26,184 @@ local mysqloo_available = false
 local tmysql_available = false
 local mysql_module = nil
 local db_connection = nil
+local activeBackend = 'sqlite'
+local connectionState = 'DISCONNECTED'
+local connectionGeneration = 0
+local nextQueryID = 0
+local pendingQueries = { }
+local reconnectScheduled = false
+local healthCheckInFlight = false
+local transactionFinalizer = nil
+local transactionState = 'IDLE'
+local transactionCommitRequested = false
+local activeTransactionExecution = nil
+local executeStatement
+local finishTransaction
+
+local _timerCreate = timer.Create
+local _timerRemove = timer.Remove
+local _stringformat = string.format
+local _tonumber = tonumber
+local _tostring = tostring
+local _mathmin = math.min
+local _mathmax = math.max
+local _mathrandom = math.random
+local _SysTime = SysTime
+local _ipairs = ipairs
+local _pairs = pairs
+local _pcall = pcall
+local _type = type
+local _error = error
+local _ErrorNoHalt = ErrorNoHalt
+local _tableinsert = table.insert
+local _tableIsEmpty = table.IsEmpty
+local _tableconcat = table.concat
+local _stringupper = string.upper
+local _stringgmatch = string.gmatch
+local _stringlower = string.lower
+local _stringfind = string.find
+local _stringsub = string.sub
+local _stringmatch = string.match
+
+local STATE_DISCONNECTED = 'DISCONNECTED'
+local STATE_CONNECTING = 'CONNECTING'
+local STATE_READY = 'READY'
+local STATE_RECONNECTING = 'RECONNECTING'
+local RECONNECT_TIMER = 'DDIDB_Reconnect'
+local CONNECT_TIMER = 'DDIDB_ConnectionTimeout'
+local HEALTH_TIMER = 'DDIDB_HealthCheck'
+local TRANSACTION_TIMER = 'DDIDB_TransactionTimeout'
+local NULL_VALUE = DDIDB.NULL or { }
+DDIDB.NULL = NULL_VALUE
 
 -- Log function for debug output
 local function log(message)
     if logEnabled then
         print('[DDIDB] ' .. message)
     end
+end
+
+local function warn(message)
+    _ErrorNoHalt('[DDIDB] WARNING: ' .. _tostring(message) .. '\n')
+end
+
+local function safeCallback(callback, ...)
+    if callback then
+        local success, callbackError = _pcall(callback, ...)
+        if (not success) then
+            _ErrorNoHalt('[DDIDB] Callback error: ' .. _tostring(callbackError) .. '\n')
+        end
+    end
+end
+
+local function queryKind(query)
+    if (_type(query) ~= 'string') then
+        return 'unknown'
+    end
+
+    local index = 1
+    local length = #query
+    while (index <= length) do
+        local character = _stringsub(query, index, index)
+        local nextCharacter = _stringsub(query, index + 1, index + 1)
+        if _stringmatch(character, '%s') then
+            index = index + 1
+        elseif (character == '-' and nextCharacter == '-') or character == '#' then
+            while (index <= length and _stringsub(query, index, index) ~= '\n' and _stringsub(query, index, index) ~= '\r') do
+                index = index + 1
+            end
+        elseif (character == '/' and nextCharacter == '*') then
+            local close = _stringfind(query, '*/', index + 2, true)
+            if (not close) then
+                return 'query'
+            end
+            index = close + 2
+        else
+            break
+        end
+    end
+
+    return _stringlower(_stringmatch(_stringsub(query, index), '^([%a]+)') or 'query')
+end
+
+local function queryMayWrite(query)
+    local kind = queryKind(query)
+    return kind ~= 'select' and kind ~= 'show' and kind ~= 'describe' and kind ~= 'desc' and kind ~= 'explain' and kind ~= 'pragma' and kind ~= 'values'
+end
+
+local function queryFailureStage(errorCode, query)
+    if (errorCode == 'INVALID_PARAMETERS') then
+        return 'parameter_validation'
+    elseif (errorCode == 'WRITE_RESULT_UNKNOWN') then
+        return 'write_result_uncertain'
+    elseif (errorCode == 'NOT_CONNECTED' or errorCode == 'CONNECTION_LOST') then
+        return 'connection'
+    elseif (errorCode == 'CONNECTION_FAILED') then
+        return 'connection_setup'
+    elseif (errorCode == 'QUERY_TIMEOUT') then
+        return 'query_timeout'
+    elseif (errorCode == 'QUEUE_FULL') then
+        return 'queue'
+    elseif (_type(errorCode) == 'string' and _stringfind(errorCode, '^TRANSACTION_')) then
+        return 'transaction'
+    end
+
+    return query and 'query_execution' or 'validation'
+end
+
+local function classifyQueryError(errorMessage, errorCode)
+    local message = _stringlower(_tostring(errorMessage or ''))
+    local signatures = {
+        { 'placeholder count does not match parameter count', 'PARAMETER_COUNT_MISMATCH' },
+        { 'unsupported sql parameter type', 'UNSUPPORTED_PARAMETER_TYPE' },
+        { 'sql parameters must', 'INVALID_PARAMETER_LIST' },
+        { 'could not escape sql string parameter', 'PARAMETER_ESCAPE_FAILED' },
+        { 'syntax error', 'SQL_SYNTAX_ERROR' },
+        { 'no such table', 'TABLE_NOT_FOUND' },
+        { 'does not exist', 'OBJECT_NOT_FOUND' },
+        { "doesn't exist", 'OBJECT_NOT_FOUND' },
+        { 'no such column', 'COLUMN_NOT_FOUND' },
+        { 'unknown column', 'COLUMN_NOT_FOUND' },
+        { 'unique constraint failed', 'UNIQUE_CONSTRAINT' },
+        { 'duplicate entry', 'DUPLICATE_KEY' },
+        { 'foreign key constraint', 'FOREIGN_KEY_CONSTRAINT' },
+        { 'not null constraint failed', 'NOT_NULL_CONSTRAINT' },
+        { 'cannot be null', 'NOT_NULL_CONSTRAINT' },
+        { 'database is locked', 'DATABASE_LOCKED' },
+        { 'database is busy', 'DATABASE_BUSY' },
+        { 'deadlock', 'DATABASE_DEADLOCK' },
+        { 'access denied', 'ACCESS_DENIED' },
+        { 'permission denied', 'ACCESS_DENIED' },
+        { 'no such function', 'FUNCTION_NOT_FOUND' },
+        { 'datatype mismatch', 'DATA_TYPE_MISMATCH' },
+        { 'data too long', 'DATA_TOO_LONG' },
+        { 'incorrect integer value', 'DATA_TYPE_MISMATCH' },
+        { 'unable to open database file', 'DATABASE_FILE_UNAVAILABLE' },
+        { 'server has gone away', 'CONNECTION_LOST' },
+        { 'lost connection', 'CONNECTION_LOST' }
+    }
+
+    for _, signature in _ipairs(signatures) do
+        if _stringfind(message, signature[1], 1, true) then
+            return signature[2]
+        end
+    end
+
+    local errorCategories = {
+        INVALID_PARAMETERS = 'INVALID_PARAMETERS',
+        NOT_CONNECTED = 'CONNECTION_NOT_READY',
+        CONNECTION_FAILED = 'CONNECTION_FAILED',
+        CONNECTION_LOST = 'CONNECTION_LOST',
+        QUERY_TIMEOUT = 'QUERY_TIMEOUT',
+        WRITE_RESULT_UNKNOWN = 'WRITE_RESULT_UNKNOWN',
+        QUEUE_FULL = 'QUEUE_FULL'
+    }
+
+    if (errorCategories[errorCode]) then
+        return errorCategories[errorCode]
+    end
+
+    return 'UNCLASSIFIED_DRIVER_ERROR'
 end
 
 -- Function to check for available MySQL modules
@@ -44,10 +218,20 @@ local function checkMySQLModules()
     local arch = jit.arch
     
     -- Determine appropriate module filenames based on OS and architecture
-    local _windows = (IsWindows and (arch == 'x64' and 'win64' or 'win32'))
-    local _linux = (IsLinux and (arch == 'x64' and 'linux64' or 'linux'))
-    local _filename_mysqloo = 'gmsv_mysqloo_' .. (_windows or _linux)
-    local _filename_tmysql4 = 'gmsv_tmysql4_' .. (_windows or _linux)
+    local platform = nil
+    if IsWindows then
+        platform = arch == 'x64' and 'win64' or 'win32'
+    elseif (IsLinux) then
+        platform = arch == 'x64' and 'linux64' or 'linux'
+    end
+
+    if (not platform) then
+        log('MySQL binary detection is unsupported on this platform')
+        return false
+    end
+
+    local _filename_mysqloo = 'gmsv_mysqloo_' .. platform
+    local _filename_tmysql4 = 'gmsv_tmysql4_' .. platform
     
     -- Check if modules exist in the binary directory
     local has_mysqloo_bin = file.Exists('bin/' .. _filename_mysqloo .. '.dll', 'LUA')
@@ -59,7 +243,7 @@ local function checkMySQLModules()
         -- Try to load MySQLOO first (preferred)
         if has_mysqloo_bin then
             log('Found MySQLOO binary')
-            mysqloo_available = pcall(function()
+            mysqloo_available = _pcall(function()
                 require('mysqloo')
             end)
 
@@ -69,7 +253,7 @@ local function checkMySQLModules()
                 log('Failed to load MySQLOO module, trying TMySQL4')
                 -- Try TMySQL as fallback
                 if has_tmysql4_bin then
-                    tmysql_available = pcall(function()
+                    tmysql_available = _pcall(function()
                         require('tmysql4')
                     end)
 
@@ -84,7 +268,7 @@ local function checkMySQLModules()
             log('MySQLOO binary not found, trying TMySQL4')
             -- Try TMySQL as fallback
             if has_tmysql4_bin then
-                tmysql_available = pcall(function()
+                tmysql_available = _pcall(function()
                     require('tmysql4')
                 end)
 
@@ -99,7 +283,7 @@ local function checkMySQLModules()
         -- Try to load TMySQL4 first (preferred)
         if has_tmysql4_bin then
             log('Found TMySQL4 binary')
-            tmysql_available = pcall(function()
+            tmysql_available = _pcall(function()
                 require('tmysql4')
             end)
 
@@ -109,7 +293,7 @@ local function checkMySQLModules()
                 log('Failed to load TMySQL4 module, trying MySQLOO')
                 -- Try MySQLOO as fallback
                 if has_mysqloo_bin then
-                    mysqloo_available = pcall(function()
+                    mysqloo_available = _pcall(function()
                         require('mysqloo')
                     end)
 
@@ -124,7 +308,7 @@ local function checkMySQLModules()
             log('TMySQL4 binary not found, trying MySQLOO')
             -- Try MySQLOO as fallback
             if has_mysqloo_bin then
-                mysqloo_available = pcall(function()
+                mysqloo_available = _pcall(function()
                     require('mysqloo')
                 end)
 
@@ -152,440 +336,1517 @@ checkMySQLModules()
 
 
 -- Error handler function
-local function handleError(errorMessage, query, errorCallback)
-    local fullError = 'SQL Error: ' .. errorMessage .. (query and (' in query: ' .. query) or '')
+local function handleError(errorMessage, query, errorCallback, errorCode)
+    -- Never include an interpolated SQL statement in diagnostics. Driver errors
+    -- can also echo values, so only emit a normalized category in debug logs.
+    local safeMessage = errorMessage
+    if query then
+        safeMessage = 'Database query failed'
+    end
+
+    local fullError = 'SQL Error: ' .. _tostring(safeMessage)
+    if query then
+        local backend = activeBackend or 'unknown'
+        local driver = (backend == 'mysql') and (mysql_module or 'unavailable') or 'sqlite'
+        local code = _tostring(errorCode or 'UNKNOWN')
+        local kind = queryKind(query)
+        local stage = queryFailureStage(errorCode, query)
+
+        fullError = fullError .. ' [code=' .. code .. ' backend=' .. backend .. ' driver=' .. driver .. ' kind=' .. kind .. ' stage=' .. stage .. '] in query: [redacted]'
+
+        if logEnabled then
+            log('Query diagnostic: code=' .. code .. ' backend=' .. backend .. ' driver=' .. driver .. ' kind=' .. kind .. ' stage=' .. stage .. ' category=' .. classifyQueryError(errorMessage, errorCode) .. ' (SQL and parameter values omitted)')
+        end
+    end
+
     log(fullError)
     
     if errorCallback then
-        errorCallback(fullError)
+        safeCallback(errorCallback, fullError, errorCode)
     else
-        ErrorNoHalt(fullError .. '\n')
+        _ErrorNoHalt(fullError .. '\n')
     end
     
     return false
 end
 
 -- Initialize the database connection
-function DDIDB:Initialize(cfg)
-    config = cfg or {}
-    
-    -- Set default values for config
-    config.Prefix = config.Prefix or ''
-    config.Debug = config.Debug or false
-    config.AutoReconnect = config.AutoReconnect or true
-    logEnabled = config.Debug
-    
-    log('Initializing database connection')
-    
-    -- Determine which database to use
-    if config.Enable then
-        -- MySQL
-        log('Using MySQL database')
-        
-        -- Check for available modules first
-        if (not checkMySQLModules()) then
-            log('No MySQL modules available, falling back to SQLite')
-            config.Enable = false
-            initialized = true
-            return true
-        end
-        
-        -- Choose MySQL module
-        if mysqloo_available then
-            mysql_module = 'mysqloo'
-            log('Using MySQLOO module')
-            
-            -- Connect to MySQL
-            db_connection = mysqloo.connect(
-                config.Host or 'localhost',
-                config.User or 'root',
-                config.Password or '',
-                config.Database or 'gmod',
-                config.Port or 3306
-            )
-            
-            -- IMPORTANT: Setting initialized = false before connecting
-            initialized = false
-            
-            -- Set up connection callbacks
-            db_connection.onConnected = function()
-                log('Successfully connected to MySQL database!')
-                reconnectAttempts = 0
-                initialized = true  -- We install it only HERE after successful connection.
-            end
-            
-            db_connection.onConnectionFailed = function(_, err)
-                initialized = false
-                handleError('MySQL connection failed: ' .. err)
-                
-                -- Try to reconnect if enabled
-                if (config.AutoReconnect and reconnectAttempts < maxReconnectAttempts) then
-                    reconnectAttempts = reconnectAttempts + 1
-                    log('Attempting to reconnect (' .. reconnectAttempts .. '/' .. maxReconnectAttempts .. ')')
-                    timer.Simple(math.min(reconnectAttempts * 5, 30), function()
-                        if IsValid(db_connection) then
-                            db_connection:connect()
-                        end
-                    end)
-                end
-            end
-            
-            -- Start connection
-            db_connection:connect()
-            
-            -- We return true because the initialization process has started.
-            -- But the actual connection will happen asynchronously.
-            return true
-            
-        elseif tmysql_available then
-            mysql_module = 'tmysql4'
-            log('Using TMySQL4 module')
-            
-            -- Connect to MySQL with TMySQL4
-            local success, result = tmysql.initialize(
-                config.Host or 'localhost',
-                config.User or 'root',
-                config.Password or '',
-                config.Database or 'gmod',
-                config.Port or 3306,
-                nil,  -- socket
-                nil,  -- flags
-                nil   -- charset
-            )
-            
-            if success then
-                log('Successfully connected to MySQL database!')
-                db_connection = result
-                initialized = true
-                reconnectAttempts = 0
-                return true
-            else
-                initialized = false
-                handleError('TMySQL4 connection failed: ' .. (result or 'Unknown error'))
-                
-                -- Try to reconnect if enabled
-                if (config.AutoReconnect and reconnectAttempts < maxReconnectAttempts) then
-                    reconnectAttempts = reconnectAttempts + 1
-                    log('Attempting to reconnect (' .. reconnectAttempts .. '/' .. maxReconnectAttempts .. ')')
-                    timer.Simple(math.min(reconnectAttempts * 5, 30), function()
-                        DDIDB:Initialize(config)
-                    end)
-                end
-                
-                return false
-            end
-        else
-            -- No MySQL module available, fall back to SQLite
-            log('No MySQL modules available, falling back to SQLite')
-            config.Enable = false
-        end
+local function clearTimer(timerName)
+    if _timerRemove then
+        _timerRemove(timerName)
     end
-    
-    -- If not using MySQL or no MySQL module is available, use SQLite
-    if (not config.Enable) then
-        log('Using SQLite database')
-        initialized = true
+end
+
+local function invokePendingError(operation, message, errorCode)
+    if operation.done then
+        return
+    end
+
+    operation.done = true
+    pendingQueries[operation.id] = nil
+    clearTimer(operation.timerName)
+    handleError(message, operation.query, operation.errorCallback, errorCode)
+end
+
+local function failPendingQueries(message, errorCode)
+    local pending = { }
+    for _, operation in _pairs(pendingQueries) do
+        _tableinsert(pending, operation)
+    end
+
+    for _, operation in _ipairs(pending) do
+        local operationCode = errorCode
+        if ((errorCode == 'CONNECTION_LOST' or errorCode == 'QUERY_TIMEOUT')
+            and queryMayWrite(operation.query)) then
+            operationCode = 'WRITE_RESULT_UNKNOWN'
+        end
+        invokePendingError(operation, message, operationCode)
+    end
+end
+
+local function failDeferredQueries(message, errorCode)
+    local queued = deferredQueryQueue
+    deferredQueryQueue = { }
+
+    for _, queryData in _ipairs(queued) do
+        handleError(message, queryData.query, queryData.errorCallback, errorCode)
+    end
+end
+
+local function drainDeferredQueries()
+    if (inTransaction or connectionState ~= STATE_READY or #deferredQueryQueue == 0) then
+        return
+    end
+
+    local queued = deferredQueryQueue
+    deferredQueryQueue = { }
+    for _, queryData in _ipairs(queued) do
+        DDIDB:Query(queryData.query, queryData.params, queryData.callback, queryData.errorCallback)
+    end
+end
+
+local scheduleReconnect
+local startConnectionAttempt
+
+local function startHealthCheck()
+    clearTimer(HEALTH_TIMER)
+    healthCheckInFlight = false
+    local interval = _tonumber(config.HealthCheckInterval) or 60
+    if (activeBackend ~= 'mysql' or interval <= 0) then
+        return
+    end
+
+    _timerCreate(HEALTH_TIMER, interval, 0, function()
+        if (connectionState ~= STATE_READY or healthCheckInFlight) then
+            return
+        end
+
+        healthCheckInFlight = true
+        DDIDB:Query('SELECT 1', nil, function()
+            healthCheckInFlight = false
+        end, function()
+            healthCheckInFlight = false
+        end)
+    end)
+end
+
+local function setConnectionReady(generation)
+    if (generation ~= connectionGeneration) then
+        return
+    end
+
+    clearTimer(CONNECT_TIMER)
+    clearTimer(RECONNECT_TIMER)
+    reconnectScheduled = false
+    reconnectAttempts = 0
+    connectionState = STATE_READY
+    initialized = true
+    log('Database connection is ready (' .. activeBackend .. ')')
+    startHealthCheck()
+    drainDeferredQueries()
+end
+
+local function connectionAttemptFailed(generation, reason)
+    if (generation ~= connectionGeneration) then
+        return
+    end
+
+    connectionGeneration = connectionGeneration + 1
+    clearTimer(CONNECT_TIMER)
+    db_connection = nil
+    initialized = false
+    connectionState = STATE_DISCONNECTED
+    handleError('Database connection failed: ' .. _tostring(reason or 'unknown error'), nil, nil, 'CONNECTION_FAILED')
+
+    if (config.AutoReconnect and reconnectAttempts < maxReconnectAttempts) then
+        scheduleReconnect(reason)
+    else
+        failDeferredQueries('Database connection is unavailable', 'NOT_CONNECTED')
+        log('Automatic reconnect is disabled or the retry limit was reached')
+    end
+end
+
+scheduleReconnect = function(reason)
+    if (reconnectScheduled or not config.AutoReconnect or reconnectAttempts >= maxReconnectAttempts) then
+        connectionState = STATE_DISCONNECTED
+        initialized = false
+        failDeferredQueries('Database connection is unavailable', 'NOT_CONNECTED')
+        return false
+    end
+
+    reconnectAttempts = reconnectAttempts + 1
+    local baseDelay = _tonumber(config.ReconnectBaseDelay) or 2
+    local maxDelay = _tonumber(config.ReconnectMaxDelay) or 30
+    local jitter = _mathmin(1, _mathmax(0, _tonumber(config.ReconnectJitter) or 0.2))
+    local delay = _mathmin(baseDelay * (2 ^ (reconnectAttempts - 1)), maxDelay)
+    delay = delay * (1 + ((_mathrandom() * 2 - 1) * jitter))
+    delay = _mathmax(0.1, delay)
+
+    connectionState = STATE_RECONNECTING
+    initialized = false
+    reconnectScheduled = true
+    log(_stringformat('Reconnect attempt %d/%d in %.1f seconds', reconnectAttempts, maxReconnectAttempts, delay))
+
+    _timerCreate(RECONNECT_TIMER, delay, 1, function()
+        reconnectScheduled = false
+        if (activeBackend == 'mysql') then
+            startConnectionAttempt(true)
+        end
+    end)
+
+    return true
+end
+
+startConnectionAttempt = function(isReconnect)
+    if (activeBackend ~= 'mysql') then
+        return false
+    end
+
+    connectionGeneration = connectionGeneration + 1
+    local generation = connectionGeneration
+    connectionState = isReconnect and STATE_RECONNECTING or STATE_CONNECTING
+    initialized = false
+    clearTimer(CONNECT_TIMER)
+
+    local timeout = _tonumber(config.ConnectionTimeout) or 15
+    if (timeout > 0) then
+        _timerCreate(CONNECT_TIMER, timeout, 1, function()
+            if (generation == connectionGeneration and connectionState ~= STATE_READY) then
+                connectionAttemptFailed(generation, 'connection timed out')
+            end
+        end)
+    end
+
+    if (mysql_module == 'mysqloo') then
+        local ok, connection = _pcall(function()
+            return mysqloo.connect(config.Host or 'localhost', config.User or 'root', config.Password or '', config.Database or 'gmod', config.Port or 3306)
+        end)
+
+        if (not ok or not connection) then
+            connectionAttemptFailed(generation, ok and 'driver returned no connection' or connection)
+            return false
+        end
+
+        db_connection = connection
+        connection.onConnected = function()
+            if (generation ~= connectionGeneration) then
+                return
+            end
+            setConnectionReady(generation)
+        end
+        connection.onConnectionFailed = function(_, err)
+            connectionAttemptFailed(generation, err)
+        end
+
+        local started, startError = _pcall(function()
+            connection:connect()
+        end)
+
+        if (not started) then
+            connectionAttemptFailed(generation, startError)
+            return false
+        end
         return true
     end
-    
+
+    if (mysql_module == 'tmysql4') then
+        local callSuccess, connected, result = _pcall(function()
+            return tmysql.initialize(config.Host or 'localhost', config.User or 'root', config.Password or '', config.Database or 'gmod', config.Port or 3306, nil, --[[ socket ]] nil, --[[ flags ]] nil  --[[ charset ]])
+        end)
+
+        if (not callSuccess) then
+            connectionAttemptFailed(generation, connected)
+            return false
+        end
+
+        if connected then
+            db_connection = result
+            setConnectionReady(generation)
+            return true
+        end
+
+        connectionAttemptFailed(generation, result or 'unknown TMySQL4 error')
+        return false
+    end
+
+    connectionAttemptFailed(generation, 'no MySQL driver is available')
     return false
 end
 
--- Check if database is connected and ready
+local function markConnectionUnavailable(reason, errorCode)
+    if (activeBackend ~= 'mysql' or connectionState == STATE_RECONNECTING or connectionState == STATE_DISCONNECTED) then
+        return
+    end
+
+    connectionGeneration = connectionGeneration + 1
+    clearTimer(CONNECT_TIMER)
+    clearTimer(HEALTH_TIMER)
+    db_connection = nil
+    initialized = false
+    connectionState = STATE_RECONNECTING
+    healthCheckInFlight = false
+
+    failPendingQueries(reason or 'Database connection was lost', errorCode or 'CONNECTION_LOST')
+    if (inTransaction and finishTransaction) then
+        finishTransaction(false, nil, reason or 'Database connection was lost', errorCode or 'CONNECTION_LOST')
+    end
+
+    if (config.AutoReconnect and reconnectAttempts < maxReconnectAttempts) then
+        scheduleReconnect(reason)
+    else
+        connectionState = STATE_DISCONNECTED
+        failDeferredQueries('Database connection is unavailable', 'NOT_CONNECTED')
+    end
+end
+
+local function isConnectionError(message)
+    local text = _stringlower(_tostring(message or ''))
+    local indicators = {
+        'server has gone away',
+        'lost connection',
+        'connection lost',
+        'connection closed',
+        'connection refused',
+        'connection reset',
+        'not connected',
+        'broken pipe',
+        'socket error',
+        'socket closed',
+        'connection timed out',
+        'connection timeout',
+        'timed out',
+        'network is unreachable',
+        'could not connect',
+        'transport endpoint'
+    }
+
+    for _, indicator in _ipairs(indicators) do
+        if _stringfind(text, indicator, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+function DDIDB:Initialize(cfg)
+    -- This library intentionally does not invent database credentials or
+    -- silently initialize itself: the embedding addon owns this configuration.
+    clearTimer(RECONNECT_TIMER)
+    clearTimer(CONNECT_TIMER)
+    clearTimer(HEALTH_TIMER)
+    clearTimer(TRANSACTION_TIMER)
+    connectionGeneration = connectionGeneration + 1
+    connectionState = STATE_DISCONNECTED
+    initialized = false
+    failPendingQueries('Database was reinitialized', 'REINITIALIZED')
+    if (inTransaction and finishTransaction) then
+        finishTransaction(false, nil, 'Database was reinitialized', 'REINITIALIZED')
+    end
+    failDeferredQueries('Database was reinitialized', 'REINITIALIZED')
+
+    config = cfg or { }
+    if (config.Prefix == nil) then config.Prefix = '' end
+    if (config.Debug == nil) then config.Debug = false end
+    if (config.AutoReconnect == nil) then config.AutoReconnect = true end
+    if (config.FallbackToSQLite == nil) then config.FallbackToSQLite = true end
+    if (config.MaxReconnectAttempts == nil) then config.MaxReconnectAttempts = 5 end
+    if (config.ConnectionTimeout == nil) then config.ConnectionTimeout = 15 end
+    if (config.QueryTimeout == nil) then config.QueryTimeout = 30 end
+    if (config.HealthCheckInterval == nil) then config.HealthCheckInterval = 60 end
+    if (config.ReconnectBaseDelay == nil) then config.ReconnectBaseDelay = 2 end
+    if (config.ReconnectMaxDelay == nil) then config.ReconnectMaxDelay = 30 end
+    if (config.ReconnectJitter == nil) then config.ReconnectJitter = 0.2 end
+    if (config.MaxDeferredQueries == nil) then config.MaxDeferredQueries = 1000 end
+    if (config.MaxTransactionQueries == nil) then config.MaxTransactionQueries = 1000 end
+    -- Migration-sensitive options stay opt-in: move/rename existing tables
+    -- before enabling UsePrefix; strict identifier and WHERE checks do not
+    -- change legacy callers unless explicitly enabled.
+    if (config.UsePrefix == nil) then config.UsePrefix = false end
+    if (config.StrictIdentifiers == nil) then config.StrictIdentifiers = false end
+    if (config.RequireWhereForWrites == nil) then config.RequireWhereForWrites = false end
+    if (config.TransactionTimeout == nil) then config.TransactionTimeout = 60 end
+
+    -- Compatibility defaults: missing MySQL modules still fall back to SQLite,
+    -- while prefixing and strict validation remain explicitly opt-in.
+    logEnabled = config.Debug
+    maxReconnectAttempts = _mathmax(0, _tonumber(config.MaxReconnectAttempts) or 5)
+    reconnectAttempts = 0
+    reconnectScheduled = false
+    transactionQueue = { }
+    deferredQueryQueue = { }
+    inTransaction = false
+    transactionFinalizer = nil
+    transactionState = 'IDLE'
+    transactionCommitRequested = false
+    activeTransactionExecution = nil
+    connectionGeneration = connectionGeneration + 1
+    initialized = false
+    db_connection = nil
+    mysql_module = nil
+
+    log('Initializing database connection')
+
+    if config.Enable then
+        if (not checkMySQLModules()) then
+            if (config.FallbackToSQLite) then
+                activeBackend = 'sqlite'
+                connectionState = STATE_READY
+                initialized = true
+                warn('MySQL was requested but no supported module loaded; using SQLite because FallbackToSQLite is enabled')
+                return true
+            end
+
+            activeBackend = 'mysql'
+            connectionState = STATE_DISCONNECTED
+            warn('MySQL was requested but no supported module loaded; startup failed because FallbackToSQLite is disabled')
+            return false
+        end
+
+        activeBackend = 'mysql'
+        if mysqloo_available then
+            mysql_module = 'mysqloo'
+        elseif tmysql_available then
+            mysql_module = 'tmysql4'
+        end
+
+        if (not mysql_module) then
+            connectionState = STATE_DISCONNECTED
+            return false
+        end
+
+        log('Requested MySQL backend; selected ' .. mysql_module)
+        return startConnectionAttempt(false)
+    end
+
+    activeBackend = 'sqlite'
+    connectionState = STATE_READY
+    initialized = true
+    log('Using SQLite database')
+    return true
+end
+
+-- Check if the selected database is connected and ready. MySQL drivers that
+-- expose a live status method are consulted; otherwise the periodic SELECT 1
+-- health check is the driver's availability signal.
 function DDIDB:IsConnected()
-    return initialized
+    if (connectionState ~= STATE_READY or not initialized) then
+        return false
+    end
+
+    if (activeBackend == 'mysql' and not db_connection) then
+        markConnectionUnavailable('MySQL connection object is missing', 'CONNECTION_LOST')
+        return false
+    end
+
+    if (activeBackend == 'mysql' and db_connection) then
+        local statusFunction = db_connection.IsConnected or db_connection.isConnected
+        if (_type(statusFunction) == 'function') then
+            local ok, status = _pcall(statusFunction, db_connection)
+            if (ok and status == false) then
+                markConnectionUnavailable('MySQL driver reports a closed connection', 'CONNECTION_LOST')
+                return false
+            end
+        elseif (mysql_module == 'mysqloo' and _type(db_connection.status) == 'function' and mysqloo and mysqloo.DATABASE_CONNECTED ~= nil) then
+            local ok, status = _pcall(db_connection.status, db_connection)
+            if (ok and status ~= mysqloo.DATABASE_CONNECTED) then
+                markConnectionUnavailable('MySQLOO reports a closed connection', 'CONNECTION_LOST')
+                return false
+            end
+        end
+    end
+
+    return true
+end
+
+function DDIDB:GetState()
+    return connectionState
+end
+
+function DDIDB:GetDriver()
+    return activeBackend == 'mysql' and mysql_module or activeBackend
 end
 
 -- Wait for database connection (with callback)
 function DDIDB:WaitForConnection(callback, timeout)
-    timeout = timeout or 60
-    local startTime = SysTime()
+    timeout = _tonumber(timeout) or 60
+    local startTime = _SysTime()
     local timerName = 'DDIDB_WaitConnection_' .. math.random(1000000)
     local lastLogTime = 0
-    
-    timer.Create(timerName, 0.5, timeout * 2, function()
-        local elapsed = SysTime() - startTime
+
+    local function finish(ok)
+        clearTimer(timerName)
+        safeCallback(callback, ok)
+    end
+
+    if self:IsConnected() then
+        safeCallback(callback, true)
+        return
+    end
+
+    _timerCreate(timerName, 0.5, 0, function()
+        local elapsed = _SysTime() - startTime
         
         -- We log the progress every 5 seconds
         if (elapsed - lastLogTime >= 5) then
             lastLogTime = elapsed
-            if (not initialized) then
-                log(string.format('Waiting for connection... (%.0f/%.0f seconds)\n', elapsed, timeout))
+            if (not self:IsConnected()) then
+                log(_stringformat('Waiting for connection... (%.0f/%.0f seconds)', elapsed, timeout))
             end
         end
         
-        if initialized then
-            timer.Remove(timerName)
-            log(string.format('Connection is set for %.1f seconds\n', elapsed))
-            if callback then
-                callback(true)
-            end
+        if self:IsConnected() then
+            log(_stringformat('Connection is ready after %.1f seconds', elapsed))
+            finish(true)
         elseif (elapsed >= timeout) then
-            timer.Remove(timerName)
-            log(string.format('Waiting time exceeded (%.0f seconds)\n', timeout))
-            if callback then
-                callback(false)
-            end
+            log(_stringformat('Waiting time exceeded (%.0f seconds)', timeout))
+            finish(false)
         end
     end)
 end
 
 -- Check if using MySQL
 function DDIDB:IsMySQL()
-    return config.Enable or false
+    return activeBackend == 'mysql'
 end
 
+local function isValidIdentifier(name, allowWildcard)
+    if (_type(name) ~= 'string' or name == '') then
+        return false
+    end
+
+    if (allowWildcard and name == '*') then
+        return true
+    end
+
+    if (_stringfind(name, '[^A-Za-z0-9_%.]')) then
+        return false
+    end
+
+    for part in _stringgmatch(name, '[^%.]+') do
+        if (not _stringmatch(part, '^[A-Za-z_][A-Za-z0-9_]*$')) then
+            return false
+        end
+    end
+
+    return not _stringfind(name, '%.%.') and _stringsub(name, 1, 1) ~= '.' and _stringsub(name, -1) ~= '.'
+end
+
+-- Prefixing is disabled by default. When enabled, a safe prefix is applied to
+-- the final segment of a simple or schema-qualified name; aliases are not
+-- accepted, and a name already starting with that prefix is left unchanged.
 -- Get table name with prefix
 function DDIDB:TableName(name)
-    return name
+    if (_type(name) ~= 'string' or name == '') then
+        return nil, 'Table name must be a non-empty string'
+    end
+
+    if (config.StrictIdentifiers or config.UsePrefix) then
+        if (not isValidIdentifier(name, false)) then
+            return nil, 'Invalid table identifier'
+        end
+    end
+
+    if (not config.UsePrefix or config.Prefix == '') then
+        return name
+    end
+
+    local _, qualifierCount = name:gsub('%.', '')
+    if (qualifierCount > 1) then
+        return nil, 'Table prefixing supports at most one schema qualifier'
+    end
+
+    local prefix = _tostring(config.Prefix)
+    if (not _stringmatch(prefix, '^[A-Za-z_][A-Za-z0-9_]*$')) then
+        return nil, 'Invalid table prefix'
+    end
+
+    local schema, tableName = _stringmatch(name, '^(.*%.)([^%.]+)$')
+    schema = schema or ''
+    tableName = tableName or name
+    if (_stringsub(tableName, 1, #prefix) == prefix) then
+        return name
+    end
+
+    return schema .. prefix .. tableName
+end
+
+local function resolveTableName(self, name, errorCallback)
+    local resolved, err = self:TableName(name)
+    if (not resolved) then
+        handleError(err or 'Invalid table name', nil, errorCallback, 'INVALID_IDENTIFIER')
+        return nil
+    end
+    return resolved
+end
+
+local function splitQualifiedTableName(name)
+    local schema, tableName = _stringmatch(name, '^([A-Za-z_][A-Za-z0-9_]*)%.([A-Za-z_][A-Za-z0-9_]*)$')
+    return schema, tableName or name
+end
+
+local function validateIdentifierOption(name, allowWildcard, label, errorCallback)
+    if (config.StrictIdentifiers and not isValidIdentifier(name, allowWildcard)) then
+        handleError('Invalid ' .. label .. ' identifier', nil, errorCallback, 'INVALID_IDENTIFIER')
+        return false
+    end
+    return true
+end
+
+local function validateColumnList(columns, errorCallback)
+    if (not config.StrictIdentifiers or columns == nil) then
+        return true
+    end
+
+    if (_type(columns) ~= 'table') then
+        handleError('Columns must be a list of identifiers in strict identifier mode', nil, errorCallback, 'INVALID_IDENTIFIER')
+        return false
+    end
+
+    local count, maxIndex = 0, 0
+    for index in _pairs(columns) do
+        if (_type(index) ~= 'number' or index < 1 or index % 1 ~= 0) then
+            handleError('Columns must be a sequential list in strict identifier mode', nil, errorCallback, 'INVALID_IDENTIFIER')
+            return false
+        end
+        count = count + 1
+        maxIndex = _mathmax(maxIndex, index)
+    end
+
+    if (count ~= maxIndex) then
+        handleError('Columns must not contain gaps in strict identifier mode', nil, errorCallback, 'INVALID_IDENTIFIER')
+        return false
+    end
+
+    for index = 1, maxIndex do
+        local column = columns[index]
+        if (not validateIdentifierOption(column, true, 'column', errorCallback)) then
+            return false
+        end
+    end
+    return true
+end
+
+local function validateOrderBy(orderBy, errorCallback)
+    if (orderBy == nil or orderBy == '') then
+        return true
+    end
+
+    if (_type(orderBy) ~= 'string') then
+        handleError('ORDER BY must be a string', nil, errorCallback, 'INVALID_IDENTIFIER')
+        return false
+    end
+
+    if (not config.StrictIdentifiers) then
+        return true
+    end
+
+    for clause in _stringgmatch(orderBy, '[^,]+') do
+        local column = _stringmatch(clause, '^%s*([A-Za-z_][A-Za-z0-9_%.]*)%s*$')
+        if (not column) then
+            column = _stringmatch(clause, '^%s*([A-Za-z_][A-Za-z0-9_%.]*)%s+[Aa][Ss][Cc]%s*$')
+        end
+
+        if (not column) then
+            column = _stringmatch(clause, '^%s*([A-Za-z_][A-Za-z0-9_%.]*)%s+[Dd][Ee][Ss][Cc]%s*$')
+        end
+
+        if (not column or not isValidIdentifier(column, false)) then
+            handleError('Invalid ORDER BY expression in strict identifier mode', nil, errorCallback, 'INVALID_IDENTIFIER')
+            return false
+        end
+    end
+    return true
+end
+
+local function validateWhereClause(whereClause, errorCallback)
+    if (whereClause == nil or whereClause == '') then
+        return true
+    end
+
+    if (_type(whereClause) ~= 'string') then
+        handleError('WHERE clause must be a string', nil, errorCallback, 'INVALID_WHERE')
+        return false
+    end
+
+    if (not config.StrictIdentifiers) then
+        return true
+    end
+
+    if (_stringfind(whereClause, '[\'"`;]') or _stringfind(whereClause, '%-%-') or _stringfind(whereClause, '/%*') or _stringfind(whereClause, '%*/') or _stringfind(whereClause, '[^A-Za-z0-9_%.%s%?%(%)<>=!]')) then
+        handleError('Raw WHERE clause is not allowed in strict identifier mode; use identifiers and ? parameters only', nil, errorCallback, 'INVALID_WHERE')
+        return false
+    end
+
+    local allowedKeywords = {
+        AND = true, OR = true, NOT = true, IS = true, NULL = true, IN = true,
+        LIKE = true, BETWEEN = true, ESCAPE = true, TRUE = true, FALSE = true
+    }
+
+    local forbiddenKeywords = {
+        SELECT = true, INSERT = true, UPDATE = true, DELETE = true, REPLACE = true,
+        CREATE = true, ALTER = true, DROP = true, TRUNCATE = true, UNION = true,
+        INTERSECT = true, EXCEPT = true, WITH = true, FROM = true, JOIN = true,
+        LEFT = true, RIGHT = true, INNER = true, OUTER = true, CROSS = true,
+        ORDER = true, GROUP = true, BY = true, HAVING = true, LIMIT = true,
+        OFFSET = true, INTO = true, VALUES = true, SET = true, PRAGMA = true,
+        ATTACH = true, DETACH = true, VACUUM = true, EXEC = true, CALL = true,
+        EXISTS = true, CASE = true, WHEN = true, THEN = true, ELSE = true,
+        END = true, COLLATE = true, REGEXP = true, GLOB = true, MATCH = true
+    }
+
+    for _, word, wordEnd in _stringgmatch(whereClause, '()([A-Za-z_][A-Za-z0-9_]*)()') do
+        local upper = _stringupper(word)
+        if forbiddenKeywords[upper] then
+            handleError('SQL structure keywords are not allowed in strict WHERE clauses', nil, errorCallback, 'INVALID_WHERE')
+            return false
+        end
+
+        if (not allowedKeywords[upper] and not isValidIdentifier(word, false)) then
+            handleError('Invalid identifier in WHERE clause', nil, errorCallback, 'INVALID_IDENTIFIER')
+            return false
+        end
+
+        local rest = _stringsub(whereClause, wordEnd)
+        if (not allowedKeywords[upper] and _stringmatch(rest, '^%s*%(')) then
+            handleError('SQL functions are not allowed in strict WHERE clauses', nil, errorCallback, 'INVALID_WHERE')
+            return false
+        end
+    end
+    return true
+end
+
+local function hasWhereClause(whereClause)
+    return _type(whereClause) == 'string' and whereClause:match('%S') ~= nil
+end
+
+local function checkWriteWhere(whereClause, operation, errorCallback)
+    if (hasWhereClause(whereClause)) then
+        return true
+    end
+
+    warn(operation .. ' called without WHERE; the whole table may be affected')
+    if config.RequireWhereForWrites then
+        handleError(operation .. ' requires a non-empty WHERE clause in strict write mode', nil, errorCallback, 'WHERE_REQUIRED')
+        return false
+    end
+    return true
 end
 
 -- Escape a string for SQL
 function DDIDB:Escape(str)
     if (not initialized) then
-        error('Database not initialized')
+        _error('Database not initialized')
         return str
     end
     
     if self:IsMySQL() then
         if (mysql_module == 'mysqloo' and db_connection) then
-            return db_connection:escape(tostring(str))
+            return db_connection:escape(_tostring(str))
         elseif (mysql_module == 'tmysql4' and db_connection) then
-            return db_connection:Escape(tostring(str))
+            return db_connection:Escape(_tostring(str))
         end
     end
     
     -- SQLite escape (basic)
-    return sql.SQLStr(tostring(str), true)
+    return sql.SQLStr(_tostring(str), true)
 end
 
--- Replace placeholders with escaped values
-local function processSQLWithParams(sqlQuery, params)
-    if (not params or #params == 0) then
-        return sqlQuery
+-- Replace only parameter markers outside quoted strings and SQL comments. This
+-- is the portable fallback for GMod drivers that do not expose native binds.
+local function processSQLWithParams(self, sqlQuery, params)
+    if (_type(sqlQuery) ~= 'string' or sqlQuery == '') then
+        return nil, 'SQL query must be a non-empty string'
     end
-    
-    local index = 1
-    local newQuery = sqlQuery:gsub('?', function()
-        local value = params[index]
-        index = index + 1
-        
-        if (value == nil) then
+
+    if (params == nil) then
+        params = { }
+    elseif (_type(params) ~= 'table') then
+        return nil, 'SQL parameters must be an array'
+    end
+
+    local paramCount = 0
+    local maxIndex = 0
+    for key in _pairs(params) do
+        if (_type(key) ~= 'number' or key < 1 or key % 1 ~= 0) then
+            return nil, 'SQL parameters must use consecutive positive integer indexes'
+        end
+        paramCount = paramCount + 1
+        maxIndex = _mathmax(maxIndex, key)
+    end
+
+    if (paramCount ~= maxIndex) then
+        return nil, 'SQL parameters must not contain gaps'
+    end
+
+    local function encodeValue(value)
+        if (value == NULL_VALUE) then
             return 'NULL'
-        elseif (type(value) == 'string') then
-            return '"' .. DDIDB:Escape(value) .. '"'
-        elseif (type(value) == 'boolean') then
+        elseif (_type(value) == 'string') then
+            local ok, escaped = _pcall(function()
+                return self:Escape(value)
+            end)
+
+            if (not ok or _type(escaped) ~= 'string') then
+                return nil, 'Could not escape SQL string parameter'
+            end
+            -- Keep string literals single-quoted for SQLite and MySQL.
+            return "'" .. escaped .. "'"
+        elseif (_type(value) == 'boolean') then
             return value and '1' or '0'
-        else
-            return tostring(value)
+        elseif (_type(value) == 'number') then
+            if (value ~= value or value == math.huge or value == -math.huge) then
+                return nil, 'SQL numeric parameters must be finite'
+            end
+            return _stringformat('%.17g', value)
         end
-    end)
-    
-    return newQuery
+        return nil, 'Unsupported SQL parameter type: ' .. _type(value)
+    end
+
+    local result = { }
+    local index = 1
+    local parameterIndex = 1
+    local quote = nil
+    local lineComment = false
+    local blockComment = false
+    local length = #sqlQuery
+
+    while (index <= length) do
+        local character = _stringsub(sqlQuery, index, index)
+        local nextCharacter = _stringsub(sqlQuery, index + 1, index + 1)
+
+        if lineComment then
+            _tableinsert(result, character)
+            if (character == '\n' or character == '\r') then
+                lineComment = false
+            end
+            index = index + 1
+        elseif (blockComment) then
+            _tableinsert(result, character)
+            if (character == '*' and nextCharacter == '/') then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+                blockComment = false
+            else
+                index = index + 1
+            end
+        elseif quote then
+            _tableinsert(result, character)
+            if (character == '\\' and index < length) then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+            elseif (character == quote) then
+                if (nextCharacter == quote) then
+                    _tableinsert(result, nextCharacter)
+                    index = index + 2
+                else
+                    quote = nil
+                    index = index + 1
+                end
+            else
+                index = index + 1
+            end
+        elseif (character == "'" or character == '"' or character == '`') then
+            quote = character
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '-' and nextCharacter == '-') then
+            lineComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        elseif (character == '#') then
+            lineComment = true
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '/' and nextCharacter == '*') then
+            blockComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        elseif (character == '?') then
+            if (parameterIndex > paramCount) then
+                return nil, 'SQL placeholder count does not match parameter count'
+            end
+
+            local replacement, errorMessage = encodeValue(params[parameterIndex])
+            if (not replacement) then
+                return nil, errorMessage
+            end
+
+            _tableinsert(result, replacement)
+            parameterIndex = parameterIndex + 1
+            index = index + 1
+        else
+            _tableinsert(result, character)
+            index = index + 1
+        end
+    end
+
+    if (parameterIndex - 1 ~= paramCount) then
+        return nil, 'SQL placeholder count does not match parameter count'
+    end
+    return _tableconcat(result)
 end
 
--- Execute a query with parameters
-function DDIDB:Query(sqlQuery, params, callback, errorCallback)
-    if (not initialized) then
-        return handleError('Database not initialized', sqlQuery, errorCallback)
+executeStatement = function(processedQuery, callback, errorCallback)
+    if (not DDIDB:IsConnected()) then
+        return handleError('Database not connected', processedQuery, errorCallback, 'NOT_CONNECTED')
     end
-    
-    local processedQuery = processSQLWithParams(sqlQuery, params)
-    log('Executing query: ' .. processedQuery)
-    
-    -- Handle transaction queue
-    if inTransaction and not (processedQuery:match('^BEGIN') or processedQuery:match('^COMMIT') or processedQuery:match('^ROLLBACK')) then
-        table.insert(transactionQueue, {
-            query = processedQuery,
-            callback = callback,
-            errorCallback = errorCallback
-        })
-        log('Query added to transaction queue')
-        return true
-    end
-    
-    -- Execute the query based on database type
-    if self:IsMySQL() then
-        if (mysql_module == 'mysqloo' and db_connection) then
-            local query = db_connection:query(processedQuery)
-            
-            query.onSuccess = function(_, data)
-                if callback then
-                    local result = {
-                        status = true,
-                        affected = query:affectedRows(),
-                        lastID = query:lastInsert(),
-                        results = data
-                    }
-                    callback(result)
-                end
-            end
-            
-            query.onError = function(_, err)
-                return handleError(err, processedQuery, errorCallback)
-            end
-            
-            query:start()
-            return true
-            
-        elseif (mysql_module == 'tmysql4' and db_connection) then
-            db_connection:Query(processedQuery, function(_, status, data, lastID, affected, err)
-                if status then
-                    if callback then
-                        local result = {
-                            status = true,
-                            affected = affected,
-                            lastID = lastID,
-                            results = data
-                        }
-                        callback(result)
-                    end
-                else
-                    return handleError(err, processedQuery, errorCallback)
-                end
-            end)
-            return true
-        else
-            return handleError('No MySQL connection available', processedQuery, errorCallback)
+
+    nextQueryID = nextQueryID + 1
+    local queryID = nextQueryID
+    local kind = queryKind(processedQuery)
+    log('Executing ' .. kind .. ' query #' .. queryID .. ' on ' .. activeBackend)
+
+    if (activeBackend == 'mysql') then
+        if (not db_connection) then
+            return handleError('No MySQL connection available', processedQuery, errorCallback, 'NOT_CONNECTED')
         end
-    else
-        -- SQLite execution
-        local success, result = pcall(function()
-            if processedQuery:match('^BEGIN') or processedQuery:match('^COMMIT') or processedQuery:match('^ROLLBACK') then
-                sql.Query(processedQuery)
-                return {
-                    status = true,
-                    affected = 0,
-                    lastID = 0,
-                    results = {}
-                }
-            else
-                local queryResult = sql.Query(processedQuery)
-                local queryError = sql.LastError()
-                
-                if (queryError and queryError ~= '') then
-                    error(queryError)
+
+        local operation = {
+            id = queryID,
+            query = processedQuery,
+            errorCallback = errorCallback,
+            done = false,
+            timerName = 'DDIDB_QueryTimeout_' .. queryID,
+            generation = connectionGeneration
+        }
+        pendingQueries[queryID] = operation
+
+        local function finishSuccess(result)
+            if operation.done then
+                return
+            end
+
+            if (operation.generation ~= connectionGeneration or connectionState ~= STATE_READY) then
+                invokePendingError(operation, 'Database connection changed before query completed', 'CONNECTION_LOST')
+                return
+            end
+
+            operation.done = true
+            pendingQueries[queryID] = nil
+            clearTimer(operation.timerName)
+            safeCallback(callback, result)
+        end
+
+        local function finishFailure(message)
+            if operation.done then
+                return
+            end
+
+            local lost = isConnectionError(message)
+            local errorCode = lost and (queryMayWrite(operation.query) and 'WRITE_RESULT_UNKNOWN' or 'CONNECTION_LOST') or 'QUERY_FAILED'
+            invokePendingError(operation, message or 'Database query failed', errorCode)
+            if lost then
+                markConnectionUnavailable(message, 'CONNECTION_LOST')
+            end
+        end
+
+        local queryTimeout = _tonumber(config.QueryTimeout) or 30
+        if (queryTimeout > 0) then
+            _timerCreate(operation.timerName, queryTimeout, 1, function()
+                if operation.done then
+                    return
                 end
-                
-                -- Get last insert ID for SQLite
+                local errorCode = queryMayWrite(operation.query) and 'WRITE_RESULT_UNKNOWN' or 'QUERY_TIMEOUT'
+                invokePendingError(operation, 'Database query timed out', errorCode)
+                markConnectionUnavailable('Database query timed out', 'QUERY_TIMEOUT')
+            end)
+        end
+
+        if (mysql_module == 'mysqloo') then
+            local ok, queryObject = _pcall(function()
+                return db_connection:query(processedQuery)
+            end)
+
+            if (not ok or not queryObject) then
+                finishFailure(ok and 'MySQLOO returned no query object' or queryObject)
+                return false
+            end
+
+            queryObject.onSuccess = function(_, data)
+                local affected = 0
                 local lastID = 0
-                if processedQuery:match('^INSERT') then
-                    local lastIDResult = sql.Query('SELECT last_insert_rowid() as id')
-                    if (lastIDResult and lastIDResult[1] and lastIDResult[1].id) then
-                        lastID = tonumber(lastIDResult[1].id) or 0
+                if (_type(queryObject.affectedRows) == 'function') then
+                    local okAffected, value = _pcall(queryObject.affectedRows, queryObject)
+                    if (okAffected) then
+                        affected = value or 0
                     end
                 end
-                
-                -- Get affected rows count (approximate for SQLite)
-                local affected = 0
-                if processedQuery:match('^INSERT') or processedQuery:match('^UPDATE') or processedQuery:match('^DELETE') then
-                    affected = 1 -- SQLite doesn't provide affected rows easily
+
+                if (_type(queryObject.lastInsert) == 'function') then
+                    local okLastID, value = _pcall(queryObject.lastInsert, queryObject)
+                    if okLastID then
+                        lastID = value or 0
+                    end
                 end
-                
-                return {
+
+                finishSuccess({
                     status = true,
                     affected = affected,
                     lastID = lastID,
-                    results = queryResult or {}
-                }
+                    results = data
+                })
             end
-        end)
-        
-        if success and callback then
-            callback(result)
+
+            queryObject.onError = function(_, err)
+                finishFailure(err)
+            end
+
+            local started, startError = _pcall(function()
+                queryObject:start()
+            end)
+
+            if (not started) then
+                finishFailure(startError)
+                return false
+            end
             return true
-        elseif not success then
-            return handleError(result, processedQuery, errorCallback)
+        elseif (mysql_module == 'tmysql4') then
+            local ok, startError = _pcall(function()
+                db_connection:Query(processedQuery, function(_, status, data, lastID, affected, err)
+                    if status then
+                        finishSuccess({
+                            status = true,
+                            affected = affected or 0,
+                            lastID = lastID or 0,
+                            results = data
+                        })
+                    else
+                        finishFailure(err or 'TMySQL4 query failed')
+                    end
+                end)
+            end)
+
+            if (not ok) then
+                finishFailure(startError)
+                return false
+            end
+            return true
         end
-        
-        return success
+
+        finishFailure('No supported MySQL query driver is available')
+        return false
     end
+
+    local success, result = _pcall(function()
+        local kind = queryKind(processedQuery)
+        if (kind == 'begin' or kind == 'commit' or kind == 'rollback') then
+            local queryResult = sql.Query(processedQuery)
+            local queryError = sql.LastError()
+            if (queryError and queryError ~= '') then
+                _error(queryError)
+            end
+
+            if (queryResult == false) then
+                _error('SQLite transaction command failed')
+            end
+
+            return {
+                status = true,
+                affected = 0,
+                lastID = 0,
+                results = { }
+            }
+        end
+
+        local queryResult = sql.Query(processedQuery)
+        local queryError = sql.LastError()
+        if (queryError and queryError ~= '') then
+            _error(queryError)
+        end
+
+        if (queryResult == false) then
+            _error('SQLite query failed')
+        end
+
+        local lastID = 0
+        if (kind == 'insert' or kind == 'replace') then
+            local lastIDResult = sql.Query('SELECT last_insert_rowid() as id')
+            if (lastIDResult and lastIDResult[1] and lastIDResult[1].id) then
+                lastID = _tonumber(lastIDResult[1].id) or 0
+            end
+        end
+
+        local affected = 0
+        if (kind == 'insert' or kind == 'replace' or kind == 'update' or kind == 'delete') then
+            local changesResult = sql.Query('SELECT changes() as c')
+            if (changesResult and changesResult[1]) then
+                affected = _tonumber(changesResult[1].c) or 0
+            end
+        end
+
+        return {
+            status = true,
+            affected = affected,
+            lastID = lastID,
+            results = queryResult or { }
+        }
+    end)
+
+    if (success) then
+        safeCallback(callback, result)
+        return true
+    end
+    return handleError(result, processedQuery, errorCallback, 'QUERY_FAILED')
+end
+
+-- Execute a query with parameters. During an explicit transaction, plain Query
+-- calls are held for after the transaction; use QueueQuery to join that
+-- transaction deliberately and avoid capturing unrelated addon queries.
+function DDIDB:Query(sqlQuery, params, callback, errorCallback)
+    if (not initialized) then
+        return handleError('Database not initialized', sqlQuery, errorCallback, 'NOT_CONNECTED')
+    end
+
+    local processedQuery, processError = processSQLWithParams(self, sqlQuery, params)
+    if (not processedQuery) then
+        return handleError(processError, sqlQuery, errorCallback, 'INVALID_PARAMETERS')
+    end
+
+    if (inTransaction) then
+        local maxDeferred = _tonumber(config.MaxDeferredQueries) or 1000
+        if (#deferredQueryQueue >= maxDeferred) then
+            return handleError('Deferred query queue is full', processedQuery, errorCallback, 'QUEUE_FULL')
+        end
+
+        _tableinsert(deferredQueryQueue, {
+            query = processedQuery,
+            params = nil,
+            callback = callback,
+            errorCallback = errorCallback
+        })
+
+        log('Query deferred until the active transaction finishes')
+        return true
+    end
+
+    return executeStatement(processedQuery, callback, errorCallback)
+end
+
+local function markAutoIncrementTokens(text)
+    local result = { }
+    local index = 1
+    local length = #text
+    local quote = nil
+    local lineComment = false
+    local blockComment = false
+
+    while (index <= length) do
+        local character = _stringsub(text, index, index)
+        local nextCharacter = _stringsub(text, index + 1, index + 1)
+        if lineComment then
+            _tableinsert(result, character)
+            if (character == '\n' or character == '\r') then lineComment = false end
+            index = index + 1
+        elseif blockComment then
+            _tableinsert(result, character)
+            if (character == '*' and nextCharacter == '/') then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+                blockComment = false
+            else
+                index = index + 1
+            end
+        elseif quote then
+            _tableinsert(result, character)
+            if (character == '\\' and index < length) then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+            elseif (character == quote) then
+                if (nextCharacter == quote) then
+                    _tableinsert(result, nextCharacter)
+                    index = index + 2
+                else
+                    quote = nil
+                    index = index + 1
+                end
+            else
+                index = index + 1
+            end
+        elseif (character == "'" or character == '"' or character == '`') then
+            quote = character
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '-' and nextCharacter == '-') then
+            lineComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        elseif (character == '#') then
+            lineComment = true
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '/' and nextCharacter == '*') then
+            blockComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        else
+            local token = _stringmatch(_stringsub(text, index), '^([A-Za-z_][A-Za-z0-9_]*)')
+            if (token and _stringupper(token) == 'AUTO_INCREMENT') then
+                _tableinsert(result, '__DDIDB_AUTO_INCREMENT__')
+                index = index + #token
+            else
+                _tableinsert(result, character)
+                index = index + 1
+            end
+        end
+    end
+    return _tableconcat(result)
+end
+
+local function transformColumnDefinition(definition, hasColumnName)
+    local replacements = {
+        VARCHAR = 'TEXT',
+        TEXT = 'TEXT',
+        TINYINT = 'INTEGER',
+        SMALLINT = 'INTEGER',
+        MEDIUMINT = 'INTEGER',
+        INT = 'INTEGER',
+        BIGINT = 'INTEGER',
+        DATETIME = 'TEXT',
+        TIMESTAMP = 'TEXT'
+    }
+
+    local sizedTypes = {
+        VARCHAR = true, TEXT = true, TINYINT = true,
+        SMALLINT = true, MEDIUMINT = true, INT = true, BIGINT = true
+    }
+
+    local marked = markAutoIncrementTokens(definition)
+    local typeStart = 1
+    local length = #marked
+
+    local function skipWhitespace(position)
+        while (position <= length and _stringmatch(_stringsub(marked, position, position), '%s')) do
+            position = position + 1
+        end
+        return position
+    end
+
+    if hasColumnName then
+        local nameStart = skipWhitespace(typeStart)
+        local first = _stringsub(marked, nameStart, nameStart)
+        if (first == '"' or first == '`' or first == '[') then
+            local close = first == '[' and ']' or first
+            local closePosition = _stringfind(marked, close, nameStart + 1, true)
+            if (not closePosition) then
+                return marked
+            end
+            typeStart = closePosition + 1
+        else
+            local name = _stringmatch(_stringsub(marked, nameStart), '^([A-Za-z_][A-Za-z0-9_]*)')
+            if (not name) then
+                return marked
+            end
+            typeStart = nameStart + #name
+        end
+    end
+
+    typeStart = skipWhitespace(typeStart)
+    local token = _stringmatch(_stringsub(marked, typeStart), '^([A-Za-z_][A-Za-z0-9_]*)')
+    if (not token) then
+        return marked
+    end
+
+    local upper = _stringupper(token)
+    local replacement = replacements[upper]
+    if (not replacement) then
+        return marked
+    end
+
+    local tokenEnd = typeStart + #token
+    local tailStart = tokenEnd
+    if sizedTypes[upper] then
+        local sizeStart = skipWhitespace(tokenEnd)
+        local size = _stringmatch(_stringsub(marked, sizeStart), '^%(%s*%d+%s*%)')
+        if (size) then
+            tailStart = sizeStart + #size
+        end
+    end
+
+    return _stringsub(marked, 1, typeStart - 1) .. replacement .. _stringsub(marked, tailStart)
+end
+
+local function splitSchemaDefinitions(schema)
+    local definitions = { }
+    local start = 1
+    local index = 1
+    local depth = 0
+    local quote = nil
+    local lineComment = false
+    local blockComment = false
+    local length = #schema
+
+    while (index <= length) do
+        local character = _stringsub(schema, index, index)
+        local nextCharacter = _stringsub(schema, index + 1, index + 1)
+        if lineComment then
+            if (character == '\n' or character == '\r') then
+                lineComment = false
+            end
+        elseif blockComment then
+            if (character == '*' and nextCharacter == '/') then
+                index = index + 1
+                blockComment = false
+            end
+        elseif quote then
+            if (character == '\\') then
+                index = index + 1
+            elseif (character == quote) then
+                if (nextCharacter == quote) then
+                    index = index + 1
+                else
+                    quote = nil
+                end
+            end
+        elseif (character == "'" or character == '"' or character == '`') then
+            quote = character
+        elseif (character == '-' and nextCharacter == '-') then
+            lineComment = true
+            index = index + 1
+        elseif (character == '#') then
+            lineComment = true
+        elseif (character == '/' and nextCharacter == '*') then
+            blockComment = true
+            index = index + 1
+        elseif (character == '(') then
+            depth = depth + 1
+        elseif (character == ')') then
+            depth = _mathmax(0, depth - 1)
+        elseif (character == ',' and depth == 0) then
+            _tableinsert(definitions, _stringsub(schema, start, index - 1))
+            start = index + 1
+        end
+        index = index + 1
+    end
+
+    _tableinsert(definitions, _stringsub(schema, start))
+    return definitions
+end
+
+local function removeAutoIncrementAndPrimaryKey(tail)
+    local result = { }
+    local index = 1
+    local length = #tail
+    local quote = nil
+    local lineComment = false
+    local blockComment = false
+    local foundPrimaryKey = false
+
+    while (index <= length) do
+        local character = _stringsub(tail, index, index)
+        local nextCharacter = _stringsub(tail, index + 1, index + 1)
+        if lineComment then
+            _tableinsert(result, character)
+            if (character == '\n' or character == '\r') then
+                lineComment = false
+            end
+            index = index + 1
+        elseif blockComment then
+            _tableinsert(result, character)
+            if (character == '*' and nextCharacter == '/') then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+                blockComment = false
+            else
+                index = index + 1
+            end
+        elseif quote then
+            _tableinsert(result, character)
+            if (character == '\\' and index < length) then
+                _tableinsert(result, nextCharacter)
+                index = index + 2
+            elseif (character == quote) then
+                if (nextCharacter == quote) then
+                    _tableinsert(result, nextCharacter)
+                    index = index + 2
+                else
+                    quote = nil
+                    index = index + 1
+                end
+            else
+                index = index + 1
+            end
+        elseif (character == "'" or character == '"' or character == '`') then
+            quote = character
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '-' and nextCharacter == '-') then
+            lineComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        elseif (character == '#') then
+            lineComment = true
+            _tableinsert(result, character)
+            index = index + 1
+        elseif (character == '/' and nextCharacter == '*') then
+            blockComment = true
+            _tableinsert(result, character .. nextCharacter)
+            index = index + 2
+        elseif (_stringsub(tail, index, index + 23) == '__DDIDB_AUTO_INCREMENT__') then
+            index = index + 24
+        else
+            local token = _stringmatch(_stringsub(tail, index), '^([A-Za-z_][A-Za-z0-9_]*)')
+            if (token and _stringupper(token) == 'PRIMARY') then
+                local keyStart = index + #token
+                while (_stringmatch(_stringsub(tail, keyStart, keyStart), '%s')) do
+                    keyStart = keyStart + 1
+                end
+
+                local keyToken = _stringmatch(_stringsub(tail, keyStart), '^([A-Za-z_][A-Za-z0-9_]*)')
+                if (keyToken and _stringupper(keyToken) == 'KEY') then
+                    foundPrimaryKey = true
+                    index = keyStart + #keyToken
+                else
+                    _tableinsert(result, character)
+                    index = index + 1
+                end
+            else
+                _tableinsert(result, character)
+                index = index + 1
+            end
+        end
+    end
+
+    return _tableconcat(result), foundPrimaryKey
+end
+
+local function convertSchemaForSQLite(schema)
+    if (_type(schema) ~= 'string' or schema == '') then
+        return nil, 'Schema must be a non-empty string'
+    end
+
+    local definitions = splitSchemaDefinitions(schema)
+    for index, definition in _ipairs(definitions) do
+        definition = transformColumnDefinition(definition, true)
+        if (_stringfind(definition, '__DDIDB_AUTO_INCREMENT__', 1, true)) then
+            local columnPrefix, tail = _stringmatch(definition, '^(%s*.-)%s+INTEGER(.*)$')
+            if (not columnPrefix or not columnPrefix:match('%S')) then
+                return nil, 'SQLite AUTO_INCREMENT conversion requires an inline INTEGER PRIMARY KEY'
+            end
+
+            local cleanTail, hasPrimaryKey = removeAutoIncrementAndPrimaryKey(tail)
+            if (not hasPrimaryKey) then
+                return nil, 'SQLite AUTO_INCREMENT conversion requires an inline INTEGER PRIMARY KEY'
+            end
+
+            tail = cleanTail
+            definitions[index] = columnPrefix .. ' INTEGER PRIMARY KEY AUTOINCREMENT' .. tail
+        else
+            definitions[index] = definition
+        end
+    end
+
+    return _tableconcat(definitions, ', ')
 end
 
 -- Check if a table exists
 function DDIDB:TableExists(name, callback)
-    local tableName = self:TableName(name)
+    local tableName = resolveTableName(self, name)
+    if (not tableName) then
+        safeCallback(callback, false)
+        return false
+    end
     
     if self:IsMySQL() then
-        local query = 'SHOW TABLES LIKE "' .. tableName .. '"'
-        self:Query(query, nil, function(data)
+        local schema, baseName = splitQualifiedTableName(tableName)
+        local query = schema and ('SHOW TABLES FROM ' .. schema .. ' LIKE ?') or 'SHOW TABLES LIKE ?'
+        self:Query(query, { baseName }, function(data)
             local exists = data.results and #data.results > 0
-            if callback then
-                callback(exists)
-            end
-        end, function(err)
-            if callback then
-                callback(false)
-            end
+            safeCallback(callback, exists)
+        end, function()
+            safeCallback(callback, false)
         end)
     else
-        local query = 'SELECT name FROM sqlite_master WHERE type="table" AND name="' .. tableName .. '"'
-        self:Query(query, nil, function(data)
+        local schema, baseName = splitQualifiedTableName(tableName)
+        local catalog = schema and (schema .. '.sqlite_master') or 'sqlite_master'
+        self:Query('SELECT name FROM ' .. catalog .. ' WHERE type = ? AND name = ?', { 'table', baseName }, function(data)
             local exists = data.results and #data.results > 0
-            if callback then
-                callback(exists)
-            end
-        end, function(err)
-            if callback then
-                callback(false)
-            end
+            safeCallback(callback, exists)
+        end, function()
+            safeCallback(callback, false)
         end)
     end
 end
 
 -- Create a table if it doesn't exist
 function DDIDB:CreateTable(name, schema, callback)
-    local tableName = self:TableName(name)
+    local tableName = resolveTableName(self, name)
+    if (not tableName) then
+        safeCallback(callback, false)
+        return false
+    end
+
+    if (_type(schema) ~= 'string' or schema == '') then
+        handleError('Schema must be a non-empty string', nil, nil, 'INVALID_SCHEMA')
+        safeCallback(callback, false)
+        return false
+    end
     
-    -- Modify schema for SQLite if needed
     local finalSchema = schema
     if (not self:IsMySQL()) then
-        -- Replace MySQL-specific types and keywords for SQLite compatibility
-        finalSchema = finalSchema:gsub('AUTO_INCREMENT', 'AUTOINCREMENT')
-        finalSchema = finalSchema:gsub('VARCHAR%((%d+)%)', 'TEXT')
-        finalSchema = finalSchema:gsub('TEXT%((%d+)%)', 'TEXT')
-        finalSchema = finalSchema:gsub('TINYINT%(%d+%)', 'INTEGER')
-        finalSchema = finalSchema:gsub('SMALLINT%(%d+%)', 'INTEGER')
-        finalSchema = finalSchema:gsub('MEDIUMINT%(%d+%)', 'INTEGER')
-        finalSchema = finalSchema:gsub('INT%(%d+%)', 'INTEGER')
-        finalSchema = finalSchema:gsub('BIGINT%(%d+%)', 'INTEGER')
-        finalSchema = finalSchema:gsub('DATETIME', 'TEXT')
-        finalSchema = finalSchema:gsub('TIMESTAMP', 'TEXT')
+        local converted, conversionError = convertSchemaForSQLite(schema)
+        if (not converted) then
+            handleError(conversionError, nil, nil, 'INVALID_SCHEMA')
+            safeCallback(callback, false)
+            return false
+        end
+        finalSchema = converted
     end
     
     local query = 'CREATE TABLE IF NOT EXISTS ' .. tableName .. ' (' .. finalSchema .. ')'
-    
     self:Query(query, nil, function(data)
-        if callback then
-            callback(data.status)
-        end
-    end, function(err)
-        if callback then
-            callback(false)
-        end
+        safeCallback(callback, data.status)
+    end, function()
+        safeCallback(callback, false)
     end)
 end
 
 -- Add a column to a table if it doesn't exist
 function DDIDB:AddColumn(tableName, columnName, columnDef, callback)
-    local fullTableName = self:TableName(tableName)
+    local fullTableName = resolveTableName(self, tableName)
+    if (not fullTableName or _type(columnName) ~= 'string' or columnName == '' or _type(columnDef) ~= 'string' or columnDef == '' or not validateIdentifierOption(columnName, false, 'column')) then
+        safeCallback(callback, false)
+        return false
+    end
     
     -- First check if the column exists
     local checkColumnQuery = ''
+    local checkColumnParams = nil
     if self:IsMySQL() then
-        checkColumnQuery = 'SHOW COLUMNS FROM ' .. fullTableName .. ' LIKE "' .. columnName .. '"'
+        checkColumnQuery = 'SHOW COLUMNS FROM ' .. fullTableName .. ' LIKE ?'
+        checkColumnParams = { columnName }
     else
-        checkColumnQuery = 'PRAGMA table_info(' .. fullTableName .. ')'
+        local schema, baseName = splitQualifiedTableName(fullTableName)
+        checkColumnQuery = schema and ('PRAGMA ' .. schema .. '.table_info(' .. baseName .. ')') or ('PRAGMA table_info(' .. fullTableName .. ')')
     end
     
-    self:Query(checkColumnQuery, nil, function(data)
+    self:Query(checkColumnQuery, checkColumnParams, function(data)
         local columnExists = false
         
         if self:IsMySQL() then
             columnExists = data.results and #data.results > 0
         else
             if data.results then
-                for _, column in ipairs(data.results) do
+                for _, column in _ipairs(data.results) do
                     if (column.name == columnName) then
                         columnExists = true
                         break
@@ -595,89 +1856,87 @@ function DDIDB:AddColumn(tableName, columnName, columnDef, callback)
         end
         
         if (not columnExists) then
-            -- Modify column definition for SQLite if needed
             local finalColumnDef = columnDef
             if (not self:IsMySQL()) then
-                finalColumnDef = finalColumnDef:gsub('VARCHAR%((%d+)%)', 'TEXT')
-                finalColumnDef = finalColumnDef:gsub('TEXT%((%d+)%)', 'TEXT')
-                finalColumnDef = finalColumnDef:gsub('TINYINT%(%d+%)', 'INTEGER')
-                finalColumnDef = finalColumnDef:gsub('SMALLINT%(%d+%)', 'INTEGER')
-                finalColumnDef = finalColumnDef:gsub('MEDIUMINT%(%d+%)', 'INTEGER')
-                finalColumnDef = finalColumnDef:gsub('INT%(%d+%)', 'INTEGER')
-                finalColumnDef = finalColumnDef:gsub('BIGINT%(%d+%)', 'INTEGER')
-                finalColumnDef = finalColumnDef:gsub('DATETIME', 'TEXT')
-                finalColumnDef = finalColumnDef:gsub('TIMESTAMP', 'TEXT')
+                finalColumnDef = transformColumnDefinition(columnDef, false)
+                if (_stringfind(finalColumnDef, '__DDIDB_AUTO_INCREMENT__', 1, true)) then
+                    handleError('AUTO_INCREMENT is not supported when adding a SQLite column', nil, nil, 'INVALID_SCHEMA')
+                    safeCallback(callback, false)
+                    return
+                end
             end
             
             local query = 'ALTER TABLE ' .. fullTableName .. ' ADD COLUMN ' .. columnName .. ' ' .. finalColumnDef
             self:Query(query, nil, function(alterData)
-                if callback then
-                    callback(alterData.status)
-                end
-            end, function(err)
-                if callback then
-                    callback(false)
-                end
+                safeCallback(callback, alterData.status)
+            end, function()
+                safeCallback(callback, false)
             end)
         else
-            if callback then
-                callback(true)
-            end -- Column already exists
+            safeCallback(callback, true)
         end
-    end, function(err)
-        if callback then
-            callback(false)
-        end
+    end, function()
+        safeCallback(callback, false)
     end)
 end
 
 -- Insert data into a table
 function DDIDB:Insert(tableName, data, callback, errorCallback)
-    if (type(data) ~= 'table' or table.IsEmpty(data)) then
-        return handleError('Invalid data for insert', nil, errorCallback)
+    if (_type(data) ~= 'table' or _tableIsEmpty(data)) then
+        return handleError('Invalid data for insert', nil, errorCallback, 'INVALID_DATA')
     end
     
-    local fullTableName = self:TableName(tableName)
-    local columns = {}
-    local placeholders = {}
-    local values = {}
+    local fullTableName = resolveTableName(self, tableName, errorCallback)
+    if (not fullTableName) then
+        return false
+    end
+
+    local columns = { }
+    local placeholders = { }
+    local values = { }
     
-    for col, val in pairs(data) do
-        table.insert(columns, col)
-        table.insert(placeholders, '?')
-        table.insert(values, val)
+    for col, val in _pairs(data) do
+        if (_type(col) ~= 'string' or col == '' or not validateIdentifierOption(col, false, 'column', errorCallback)) then
+            return false
+        end
+        _tableinsert(columns, col)
+        _tableinsert(placeholders, '?')
+        _tableinsert(values, val)
     end
     
-    local query = 'INSERT INTO ' .. fullTableName .. 
-                  ' (' .. table.concat(columns, ', ') .. ') ' .. 
-                  'VALUES (' .. table.concat(placeholders, ', ') .. ')'
-    
+    local query = 'INSERT INTO ' .. fullTableName ..  ' (' .. _tableconcat(columns, ', ') .. ') ' ..  'VALUES (' .. _tableconcat(placeholders, ', ') .. ')'
     return self:Query(query, values, callback, errorCallback)
 end
 
 -- Update data in a table
 function DDIDB:Update(tableName, data, whereClause, whereParams, callback, errorCallback)
-    if (type(data) ~= 'table' or table.IsEmpty(data)) then
-        return handleError('Invalid data for update', nil, errorCallback)
+    if (_type(data) ~= 'table' or _tableIsEmpty(data)) then
+        return handleError('Invalid data for update', nil, errorCallback, 'INVALID_DATA')
     end
     
-    local fullTableName = self:TableName(tableName)
-    local setParts = {}
-    local values = {}
+    local fullTableName = resolveTableName(self, tableName, errorCallback)
+    if (not fullTableName or not checkWriteWhere(whereClause, 'Update', errorCallback) or not validateWhereClause(whereClause, errorCallback)) then
+        return false
+    end
+
+    local setParts = { }
+    local values = { }
     
-    for col, val in pairs(data) do
-        table.insert(setParts, col .. ' = ?')
-        table.insert(values, val)
+    for col, val in _pairs(data) do
+        if (_type(col) ~= 'string' or col == '' or not validateIdentifierOption(col, false, 'column', errorCallback)) then
+            return false
+        end
+        _tableinsert(setParts, col .. ' = ?')
+        _tableinsert(values, val)
     end
     
-    local query = 'UPDATE ' .. fullTableName .. 
-                  ' SET ' .. table.concat(setParts, ', ')
+    local query = 'UPDATE ' .. fullTableName ..  ' SET ' .. _tableconcat(setParts, ', ')
     
     if (whereClause and whereClause ~= '') then
         query = query .. ' WHERE ' .. whereClause
         if whereParams then
-            for _, val in ipairs(whereParams) do
-                table.insert(values, val)
+            for _, val in _ipairs(whereParams) do
+                _tableinsert(values, val)
             end
         end
     end
@@ -687,9 +1946,12 @@ end
 
 -- Delete data from a table
 function DDIDB:Delete(tableName, whereClause, whereParams, callback, errorCallback)
-    local fullTableName = self:TableName(tableName)
+    local fullTableName = resolveTableName(self, tableName, errorCallback)
+    if (not fullTableName or not checkWriteWhere(whereClause, 'Delete', errorCallback) or not validateWhereClause(whereClause, errorCallback)) then
+        return false
+    end
+
     local query = 'DELETE FROM ' .. fullTableName
-    
     if (whereClause and whereClause ~= '') then
         query = query .. ' WHERE ' .. whereClause
     end
@@ -699,11 +1961,21 @@ end
 
 -- Select data from a table
 function DDIDB:Select(tableName, columns, whereClause, whereParams, orderBy, limit, callback, errorCallback)
-    local fullTableName = self:TableName(tableName)
+    local fullTableName = resolveTableName(self, tableName, errorCallback)
+    if (not fullTableName or not validateColumnList(columns, errorCallback) or not validateOrderBy(orderBy, errorCallback) or not validateWhereClause(whereClause, errorCallback)) then
+        return false
+    end
+
     local columnStr = '*'
-    
-    if (columns and type(columns) == 'table' and #columns > 0) then
-        columnStr = table.concat(columns, ', ')
+    if (columns and _type(columns) == 'table' and #columns > 0) then
+        if (config.StrictIdentifiers) then
+            for _, column in _ipairs(columns) do
+                if (not validateIdentifierOption(column, true, 'column', errorCallback)) then
+                    return false
+                end
+            end
+        end
+        columnStr = _tableconcat(columns, ', ')
     end
     
     local query = 'SELECT ' .. columnStr .. ' FROM ' .. fullTableName
@@ -716,8 +1988,8 @@ function DDIDB:Select(tableName, columns, whereClause, whereParams, orderBy, lim
         query = query .. ' ORDER BY ' .. orderBy
     end
     
-    if (limit and tonumber(limit)) then
-        query = query .. ' LIMIT ' .. tonumber(limit)
+    if (limit and _tonumber(limit)) then
+        query = query .. ' LIMIT ' .. _tonumber(limit)
     end
     
     return self:Query(query, whereParams, callback, errorCallback)
@@ -725,9 +1997,12 @@ end
 
 -- Count rows in a table
 function DDIDB:Count(tableName, whereClause, whereParams, callback, errorCallback)
-    local fullTableName = self:TableName(tableName)
+    local fullTableName = resolveTableName(self, tableName, errorCallback)
+    if (not fullTableName or not validateWhereClause(whereClause, errorCallback)) then
+        return false
+    end
+
     local query = 'SELECT COUNT(*) as count FROM ' .. fullTableName
-    
     if (whereClause and whereClause ~= '') then
         query = query .. ' WHERE ' .. whereClause
     end
@@ -736,8 +2011,9 @@ function DDIDB:Count(tableName, whereClause, whereParams, callback, errorCallbac
         if (data.status and data.results and data.results[1]) then
             local countResult = {
                 status = true,
-                count = tonumber(data.results[1].count) or 0
+                count = _tonumber(data.results[1].count) or 0
             }
+
             if callback then
                 callback(countResult)
             end
@@ -755,6 +2031,9 @@ end
 -- Find a record by ID
 function DDIDB:FindByID(tableName, id, idColumn, callback, errorCallback)
     idColumn = idColumn or 'id'
+    if (_type(idColumn) ~= 'string' or idColumn == '' or not validateIdentifierOption(idColumn, false, 'column', errorCallback)) then
+        return false
+    end
     
     return self:Select(tableName, nil, idColumn .. ' = ?', { id }, nil, 1, function(data)
         if (data.status and data.results and data.results[1]) then
@@ -775,110 +2054,272 @@ function DDIDB:BeginTransaction()
         log('Transaction already in progress')
         return false
     end
-    
+
+    if (not self:IsConnected()) then
+        handleError('Cannot begin a transaction while the database is unavailable', nil, nil, 'NOT_CONNECTED')
+        return false
+    end
+
     inTransaction = true
-    transactionQueue = {}
-    
-    return self:Query('BEGIN', nil, function()
+    transactionQueue = { }
+    transactionState = 'BEGINNING'
+    transactionCommitRequested = false
+    transactionFinalizer = nil
+    activeTransactionExecution = nil
+
+    local started = executeStatement('BEGIN', function()
+        if (not inTransaction) then
+            return
+        end
+
+        if (transactionState == 'ROLLBACK_REQUESTED') then
+            transactionState = 'ACTIVE'
+            self:RollbackTransaction()
+            return
+        end
+
+        transactionState = 'ACTIVE'
         log('Transaction begun')
+        local timeout = _tonumber(config.TransactionTimeout) or 60
+        if (timeout > 0) then
+            _timerCreate(TRANSACTION_TIMER, timeout, 1, function()
+                if (inTransaction and transactionState == 'ACTIVE') then
+                    local queued = transactionQueue
+                    transactionQueue = { }
+                    for _, queryData in _ipairs(queued) do
+                        handleError('Transaction timed out before query execution', queryData.query, queryData.errorCallback, 'TRANSACTION_TIMEOUT')
+                    end
+                    transactionState = 'ROLLING_BACK'
+                    executeStatement('ROLLBACK', function()
+                        finishTransaction(false, nil, 'Transaction timed out', 'TRANSACTION_TIMEOUT')
+                    end, function()
+                        finishTransaction(false, nil, 'Transaction timed out', 'TRANSACTION_TIMEOUT')
+                    end)
+                end
+            end)
+        end
+
+        if transactionCommitRequested then
+            self:CommitTransaction(transactionFinalizer)
+        end
+    end, function(err, errorCode)
+        if inTransaction then
+            _ErrorNoHalt('[DDIDB] Transaction could not begin\n')
+            finishTransaction(false, nil, err, errorCode or 'TRANSACTION_BEGIN_FAILED')
+        end
     end)
+
+    if (not started and inTransaction and transactionState == 'BEGINNING') then
+        finishTransaction(false, nil, 'Could not start transaction', 'TRANSACTION_BEGIN_FAILED')
+    end
+    return started
+end
+
+local function notifyQueuedTransactionErrors(queue, firstIndex, message, errorCode)
+    if (not queue) then
+        return
+    end
+
+    for index = firstIndex or 1, #queue do
+        local queryData = queue[index]
+        if (queryData and queryData.errorCallback) then
+            handleError(message, queryData.query, queryData.errorCallback, errorCode)
+        end
+    end
+end
+
+finishTransaction = function(success, results, errorMessage, errorCode, pendingAlreadyNotified)
+    if (not inTransaction) then
+        return false
+    end
+
+    clearTimer(TRANSACTION_TIMER)
+    local waitingQueue = transactionQueue
+    local executingQueue = activeTransactionExecution
+    transactionQueue = { }
+    activeTransactionExecution = nil
+    inTransaction = false
+    transactionState = 'IDLE'
+    transactionCommitRequested = false
+
+    if (not success and not pendingAlreadyNotified) then
+        local message = errorMessage or 'Transaction was rolled back'
+        notifyQueuedTransactionErrors(waitingQueue, 1, message, errorCode or 'TRANSACTION_ROLLED_BACK')
+        if executingQueue then
+            notifyQueuedTransactionErrors(executingQueue, 1, message, errorCode or 'TRANSACTION_ROLLED_BACK')
+        end
+    end
+
+    local finalizer = transactionFinalizer
+    transactionFinalizer = nil
+    if finalizer then
+        safeCallback(finalizer, success, results)
+    end
+
+    drainDeferredQueries()
+    return true
+end
+
+local function rollbackAfterTransactionFailure(message, errorCode, results, executingQueue, nextIndex)
+    if (not inTransaction) then
+        return false
+    end
+
+    transactionState = 'ROLLING_BACK'
+    clearTimer(TRANSACTION_TIMER)
+    notifyQueuedTransactionErrors(transactionQueue, 1, message, errorCode)
+    transactionQueue = { }
+    notifyQueuedTransactionErrors(executingQueue, nextIndex or 1, message, errorCode)
+
+    if (not DDIDB:IsConnected()) then
+        finishTransaction(false, results, message, errorCode, true)
+        return false
+    end
+
+    local rollbackStarted = executeStatement('ROLLBACK', function()
+        log('Transaction rolled back after an error')
+        finishTransaction(false, results, message, errorCode, true)
+    end, function()
+        finishTransaction(false, results, message, errorCode, true)
+    end)
+
+    if (not rollbackStarted and inTransaction) then
+        finishTransaction(false, results, message, errorCode, true)
+    end
+    return rollbackStarted
+end
+
+local function executeTransactionQueue(callback)
+    if (not inTransaction or transactionState ~= 'ACTIVE') then
+        return false
+    end
+
+    clearTimer(TRANSACTION_TIMER)
+    transactionState = 'COMMITTING'
+    local queue = transactionQueue
+    transactionQueue = { }
+    activeTransactionExecution = queue
+    local results = { }
+    local index = 1
+
+    local function commit()
+        if (not inTransaction or transactionState ~= 'COMMITTING') then
+            return
+        end
+
+        local commitStarted = executeStatement('COMMIT', function()
+            log('Transaction committed with ' .. #queue .. ' queued queries')
+            finishTransaction(true, #queue > 0 and results or nil)
+        end, function(err, errorCode)
+            _ErrorNoHalt('[DDIDB] Transaction commit failed; attempting rollback\n')
+            rollbackAfterTransactionFailure(err or 'Transaction commit failed', errorCode or 'TRANSACTION_COMMIT_FAILED', results, queue, #queue + 1)
+        end)
+        if (not commitStarted and inTransaction) then
+            rollbackAfterTransactionFailure('Transaction commit failed', 'TRANSACTION_COMMIT_FAILED', results, queue, #queue + 1)
+        end
+    end
+
+    local function runNext()
+        if (not inTransaction or transactionState ~= 'COMMITTING') then
+            return
+        end
+
+        if (index > #queue) then
+            commit()
+            return
+        end
+
+        local queryIndex = index
+        local queryData = queue[queryIndex]
+        index = index + 1
+        local started = executeStatement(queryData.query, function(data)
+            results[queryIndex] = data
+            safeCallback(queryData.callback, data)
+            runNext()
+        end, function(err, errorCode)
+            if (queryData.errorCallback) then
+                safeCallback(queryData.errorCallback, err, errorCode)
+            else
+                _ErrorNoHalt('[DDIDB] Transaction query failed; rolling back\n')
+            end
+            rollbackAfterTransactionFailure(err or 'Transaction query failed', errorCode or 'TRANSACTION_QUERY_FAILED', results, queue, index)
+        end)
+
+        if (not started and inTransaction and transactionState == 'COMMITTING') then
+            rollbackAfterTransactionFailure('Transaction query could not be started', 'TRANSACTION_QUERY_FAILED', results, queue, index)
+        end
+    end
+
+    if (#queue == 0) then
+        commit()
+    else
+        runNext()
+    end
+    return true
 end
 
 -- Commit a transaction
 function DDIDB:CommitTransaction(callback)
     if (not inTransaction) then
         log('No transaction in progress')
-        if callback then
-            callback(false)
-        end
+        safeCallback(callback, false)
         return false
     end
-    
-    local allSuccess = true
-    local results = {}
-    local completedQueries = 0
-    
-    -- If no queries in queue, just commit
-    if (#transactionQueue == 0) then
-        inTransaction = false
-        return self:Query('COMMIT', nil, function(data)
-            log('Empty transaction committed')
-            if callback then
-                callback(true)
-            end
-        end)
+
+    if callback then
+        transactionFinalizer = callback
     end
-    
-    -- Execute all queries in the queue
-    for i, queryData in ipairs(transactionQueue) do
-        self:Query(queryData.query, nil, function(data)
-            results[i] = data
-            completedQueries = completedQueries + 1
-            
-            if queryData.callback then
-                queryData.callback(data)
-            end
-            
-            -- If all queries complete, commit the transaction
-            if (completedQueries == #transactionQueue) then
-                inTransaction = false
-                transactionQueue = {}
-                
-                self:Query('COMMIT', nil, function(commitData)
-                    log('Transaction committed with ' .. completedQueries .. ' queries')
-                    if callback then
-                        callback(allSuccess, results)
-                    end
-                end)
-            end
-        end, function(err)
-            allSuccess = false
-            completedQueries = completedQueries + 1
-            
-            if queryData.errorCallback then
-                queryData.errorCallback(err)
-            end
-            
-            -- If all queries complete, check if we should commit or rollback
-            if (completedQueries == #transactionQueue) then
-                inTransaction = false
-                transactionQueue = {}
-                
-                if allSuccess then
-                    self:Query('COMMIT', nil, function()
-                        log('Transaction committed despite errors')
-                        if callback then
-                            callback(false, results)
-                        end
-                    end)
-                else
-                    self:Query('ROLLBACK', nil, function()
-                        log('Transaction rolled back due to errors')
-                        if callback then
-                            callback(false, results)
-                        end
-                    end)
-                end
-            end
-        end)
+
+    if (transactionState == 'BEGINNING') then
+        transactionCommitRequested = true
+        return true
+    elseif (transactionState == 'ROLLBACK_REQUESTED') then
+        return false
+    elseif (transactionState ~= 'ACTIVE') then
+        return false
     end
-    
-    return true
+
+    return executeTransactionQueue(callback)
 end
 
 -- Rollback a transaction
-function DDIDB:RollbackTransaction()
+function DDIDB:RollbackTransaction(callback)
     if (not inTransaction) then
         log('No transaction in progress')
         return false
     end
-    
-    inTransaction = false
-    transactionQueue = {}
-    
-    return self:Query('ROLLBACK', nil, function()
+
+    if (transactionState == 'COMMITTING' or transactionState == 'ROLLING_BACK') then
+        log('Cannot start a second transaction finalization')
+        return false
+    end
+
+    if callback then
+        transactionFinalizer = callback
+    end
+
+    if (transactionState == 'BEGINNING') then
+        transactionState = 'ROLLBACK_REQUESTED'
+        return true
+    end
+
+    transactionState = 'ROLLING_BACK'
+    clearTimer(TRANSACTION_TIMER)
+    notifyQueuedTransactionErrors(transactionQueue, 1, 'Transaction rolled back before query execution', 'TRANSACTION_ROLLED_BACK')
+    transactionQueue = { }
+
+    local started = executeStatement('ROLLBACK', function()
         log('Transaction rolled back')
+        finishTransaction(false, nil, 'Transaction rolled back', 'TRANSACTION_ROLLED_BACK')
+    end, function()
+        _ErrorNoHalt('[DDIDB] Transaction rollback failed\n')
+        finishTransaction(false, nil, 'Transaction rollback failed', 'TRANSACTION_ROLLBACK_FAILED')
     end)
+
+    if (not started and inTransaction) then
+        finishTransaction(false, nil, 'Transaction rollback failed', 'TRANSACTION_ROLLBACK_FAILED')
+    end
+    return started
 end
 
 -- Queue a query in a transaction
@@ -887,9 +2328,27 @@ function DDIDB:QueueQuery(query, params, callback, errorCallback)
         log('No transaction in progress, executing query directly')
         return self:Query(query, params, callback, errorCallback)
     end
-    
-    local processedQuery = processSQLWithParams(query, params)
-    table.insert(transactionQueue, {
+
+    if (transactionState == 'COMMITTING' or transactionState == 'ROLLING_BACK' or transactionState == 'ROLLBACK_REQUESTED') then
+        return handleError('Cannot add a query after transaction finalization has started', query, errorCallback, 'TRANSACTION_CLOSED')
+    end
+
+    local processedQuery, processError = processSQLWithParams(self, query, params)
+    if (not processedQuery) then
+        return handleError(processError, query, errorCallback, 'INVALID_PARAMETERS')
+    end
+
+    local kind = queryKind(processedQuery)
+    if (kind == 'begin' or kind == 'commit' or kind == 'rollback') then
+        return handleError('Transaction control statements must use the transaction API', processedQuery, errorCallback, 'TRANSACTION_CONTROL')
+    end
+
+    local maxQueued = _tonumber(config.MaxTransactionQueries) or 1000
+    if (#transactionQueue >= maxQueued) then
+        return handleError('Transaction query queue is full', processedQuery, errorCallback, 'QUEUE_FULL')
+    end
+
+    _tableinsert(transactionQueue, {
         query = processedQuery,
         callback = callback,
         errorCallback = errorCallback
@@ -901,6 +2360,8 @@ end
 
 -- Direct SQL query without processing (for advanced use)
 function DDIDB:RawQuery(query, callback, errorCallback)
+    -- Advanced API: callers own SQL structure and must bind all untrusted data
+    -- through Query/QueueQuery rather than concatenating it into this string.
     return self:Query(query, nil, callback, errorCallback)
 end
 
