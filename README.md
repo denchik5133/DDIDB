@@ -1,18 +1,82 @@
 # DDIDB
 
-`DDIDB` is DanLib's server-side database layer for Garry's Mod. It exposes one callback-based API for SQLite and optional MySQL drivers (`mysqloo` or `tmysql4`), plus table helpers and transaction queues.
+**DDIDB** is a server-side database library for [Garry's Mod](https://store.steampowered.com/app/4000/Garrys_Mod/). It provides a shared callback-based API for SQLite and MySQL, with support for `mysqloo` and `tmysql4`.
 
-This guide describes the DDIDB 1.1.0 API. Load the module on the server and call `DDIDB:Initialize(config)` from the addon that owns the database configuration. When the file is loaded by DanLib, the library loader includes it automatically.
+<blockquote>
+  <strong>Current version: 1.2.0</strong><br>
+  This documentation describes the 1.2.0 implementation in <code>ddidb.lua</code>.
+</blockquote>
 
-## Quick start
+## Features
 
-This example initializes SQLite, creates a player table, then inserts and reads a row. Run it after DDIDB has loaded.
+- SQLite support built into Garry's Mod.
+- Optional MySQL support through `mysqloo` or `tmysql4`.
+- Multiple independent database connections.
+- Callback-based queries and CRUD helpers.
+- `?` parameter placeholders for query values.
+- Transactions with sequential query execution and automatic rollback on failure.
+- Automatic MySQL reconnection with bounded exponential backoff and jitter.
+- Connection health checks and query/connection timeouts.
+- Optional table prefixes and strict identifier/WHERE validation.
+- Connection state and diagnostic information.
+- Compatibility facade for the default connection.
+
+## Requirements
+
+- A Garry's Mod dedicated server.
+- Server-side Lua execution.
+- For MySQL only: a compatible `mysqloo` or `tmysql4` binary for the server OS and architecture.
+
+SQLite does not require an additional binary.
+
+### MySQL modules
+
+Install one compatible module in:
+
+```text
+garrysmod/lua/bin/
+```
+
+DDIDB checks for the platform-specific files:
+
+| Platform | MySQLOO | TMySQL4 |
+|---|---|---|
+| Windows 64-bit | `gmsv_mysqloo_win64.dll` | `gmsv_tmysql4_win64.dll` |
+| Windows 32-bit | `gmsv_mysqloo_win32.dll` | `gmsv_tmysql4_win32.dll` |
+| Linux 64-bit | `gmsv_mysqloo_linux64.dll` | `gmsv_tmysql4_linux64.dll` |
+| Linux 32-bit | `gmsv_mysqloo_linux.dll` | `gmsv_tmysql4_linux.dll` |
+
+Downloads:
+
+- [MySQLOO releases](https://github.com/FredyH/MySQLOO/releases)
+- [TMySQL4 releases](https://github.com/SuperiorServers/gm_tmysql4/releases)
+
+The preferred driver can be selected with `PreferredModule = 'mysqloo'` or `PreferredModule = 'tmysql4'`. DDIDB tries the preferred driver first and then the other available driver.
+
+## Installation
+
+1. Download `ddidb.lua` from this repository.
+2. Place it in a server-side Lua location that your addon can include.
+3. Include it on the server before calling the DDIDB API.
+4. Initialize the default connection, or create a named connection with `DDIDB:Connect`.
+
+Example include:
+
+```lua
+if (not DDIDB) then
+    include('path/to/ddidb.lua')
+end
+```
+
+The exact include path depends on where you install the file. Do not include the library on the client.
+
+## Quick start: SQLite
+
+SQLite is selected when `Enable` is `false` or omitted.
 
 ```lua
 local initialized = DDIDB:Initialize({
-    Enable = false, -- SQLite
-    Prefix = 'myaddon_',
-    UsePrefix = true,
+    Enable = false,
     Debug = false
 })
 
@@ -39,17 +103,18 @@ DDIDB:WaitForConnection(function(connected)
         end
 
         local steamID = 'STEAM_0:1:123456'
+
         DDIDB:Insert('players', {
             steamid = steamID,
             name = 'Example Player',
             credits = 100
         }, function(result)
-            print('Inserted player with ID:', result.lastID)
+            print('[MyAddon] Inserted row ID:', result.lastID)
 
             DDIDB:Select('players', { 'id', 'name', 'credits' }, 'steamid = ?', { steamID }, nil, 1, function(data)
-                local player = data.results and data.results[1]
-                if player then
-                    print(player.name, player.credits)
+                local playerData = data.results and data.results[1]
+                if playerData then
+                    print(playerData.name, playerData.credits)
                 end
             end)
         end)
@@ -57,220 +122,273 @@ DDIDB:WaitForConnection(function(connected)
 end)
 ```
 
-`WaitForConnection` calls its callback immediately for SQLite. With MySQL, it waits for the connection or until its timeout expires. Call database-dependent setup from that callback so it works with either backend.
+`WaitForConnection` calls back immediately when SQLite is ready. With MySQL, it waits until the connection becomes ready or the timeout expires. Put database-dependent setup inside this callback so the same code works with either backend.
 
-## Backends
+## MySQL configuration
 
-### SQLite
-
-SQLite is selected when `Enable` is `false` or omitted. It is ready as soon as `Initialize` returns.
-
-### MySQL
-
-Set `Enable = true` and provide server-side connection settings. DDIDB uses an installed `mysqloo` or `tmysql4` binary.
+Keep credentials in a server-only configuration file. Never put real database credentials in client files, public repositories, or distributed Workshop content.
 
 ```lua
--- Load this table from a server-only configuration file.
--- Do not distribute real database credentials to clients or publish them
--- in a Workshop addon.
-local databaseConfig = include('myaddon/server/database_config.lua')
+local mysqlConfig = {
+    Enable = true,
 
-databaseConfig.Enable = true
-databaseConfig.FallbackToSQLite = false
-databaseConfig.AutoReconnect = true
+    Host = '127.0.0.1',
+    Port = 3306,
+    User = 'gmod_user',
+    Password = 'CHANGE_ME',
+    Database = 'gmod',
 
-if (not DDIDB:Initialize(databaseConfig)) then
-    ErrorNoHalt('[MyAddon] Could not start the MySQL connection\n')
+    PreferredModule = 'tmysql4',
+    FallbackToSQLite = false,
+
+    Debug = false
+}
+
+local initialized = DDIDB:Initialize(mysqlConfig)
+if (not initialized) then
+    ErrorNoHalt('[MyAddon] Could not start DDIDB MySQL connection\n')
     return
 end
 
 DDIDB:WaitForConnection(function(connected)
     if connected then
-        print('DDIDB is connected through', DDIDB:GetDriver())
+        print('[MyAddon] Connected through:', DDIDB:GetDriver())
     else
-        ErrorNoHalt('[MyAddon] MySQL connection did not become ready\n')
+        ErrorNoHalt('[MyAddon] MySQL did not become ready\n')
     end
 end, 30)
 ```
 
-`FallbackToSQLite` defaults to `true`. It applies when MySQL was requested but no supported driver module could be loaded. It does not switch to SQLite after a loaded MySQL driver fails to connect; in that case DDIDB follows its reconnect settings.
+### SQLite fallback behavior
 
-## Configuration
+`FallbackToSQLite` defaults to `true`. It is used only when MySQL was requested but no supported MySQL module could be loaded.
 
-All options are optional. Defaults are shown below.
+It does **not** switch to SQLite when a loaded MySQL driver cannot connect to the database. In that case DDIDB reports the connection failure and continues its automatic reconnect process.
 
-| Option | Default | Purpose |
+If MySQL is required for your addon, set `FallbackToSQLite = false` so a missing module does not silently start a separate SQLite database.
+
+## Configuration reference
+
+All options are optional. Defaults below are taken from the 1.2.0 implementation.
+
+| Option | Default | Description |
 |---|---:|---|
-| `Enable` | `false` | Select MySQL when `true`; otherwise use SQLite. |
+| `Enable` | `false` | Use MySQL when `true`; otherwise use SQLite. |
 | `Host` | `'localhost'` | MySQL host. |
 | `Port` | `3306` | MySQL port. |
-| `User` | `'root'` | MySQL user. Set this explicitly on a server. |
-| `Password` | `''` | MySQL password. Keep it in server-only configuration. |
+| `User` | `'root'` | MySQL username. Set this explicitly on production servers. |
+| `Password` | `''` | MySQL password. Keep it server-side. |
 | `Database` | `'gmod'` | MySQL database name. |
-| `FallbackToSQLite` | `true` | Use SQLite if MySQL was requested but no supported module loaded. |
-| `Prefix` | `''` | Prefix applied to table names when `UsePrefix` is enabled. |
-| `UsePrefix` | `false` | Apply `Prefix` to table names. Disabled by default to preserve existing names. |
-| `StrictIdentifiers` | `false` | Validate table, column, ordering, and `WHERE` identifiers. |
-| `RequireWhereForWrites` | `false` | Reject `Update` or `Delete` calls without a non-empty `WHERE`. |
-| `Debug` | `false` | Enable DDIDB debug logs and safe query-error categories. |
-| `AutoReconnect` | `true` | Retry a lost MySQL connection. |
-| `MaxReconnectAttempts` | `5` | Maximum automatic MySQL reconnect attempts; `0` disables retries. |
-| `ConnectionTimeout` | `15` | Seconds allowed for a MySQL connection attempt. |
-| `QueryTimeout` | `30` | Seconds allowed for an individual query; `0` disables the timeout. |
-| `HealthCheckInterval` | `60` | Seconds between MySQL health checks; `0` disables them. |
-| `ReconnectBaseDelay` | `2` | Initial reconnect delay in seconds. |
-| `ReconnectMaxDelay` | `30` | Maximum reconnect delay in seconds. |
+| `PreferredModule` | `'tmysql4'` | Preferred driver: `tmysql4` or `mysqloo`. |
+| `FallbackToSQLite` | `true` | Use SQLite if no supported MySQL module can be loaded. |
+| `Debug` | `false` | Enable verbose diagnostic logging. |
+| `Prefix` | `''` | Prefix used by table helpers when `UsePrefix` is enabled. |
+| `UsePrefix` | `false` | Apply `Prefix` to table names passed to table helpers. |
+| `StrictIdentifiers` | `false` | Validate identifiers, `ORDER BY`, and `WHERE` expressions in helper methods. |
+| `RequireWhereForWrites` | `false` | Reject `Update` and `Delete` calls without a non-empty `WHERE`. |
+| `ConnectionTimeout` | `15` | MySQL connection-attempt timeout in seconds. |
+| `QueryTimeout` | `30` | MySQL query timeout in seconds; `0` disables it. |
+| `HealthCheckInterval` | `60` | MySQL health-check interval in seconds; `0` disables it. |
+| `ReconnectBaseDelay` | `2` | Initial automatic reconnect delay in seconds. |
+| `ReconnectMaxDelay` | `30` | Maximum automatic reconnect delay in seconds. |
 | `ReconnectJitter` | `0.2` | Random reconnect-delay variation, clamped to `0`–`1`. |
-| `MaxDeferredQueries` | `1000` | Maximum plain `Query` calls deferred during a transaction. |
-| `MaxTransactionQueries` | `1000` | Maximum queries accepted by `QueueQuery`. |
-| `TransactionTimeout` | `60` | Maximum active transaction duration in seconds; `0` disables the timeout. |
+| `MaxDeferredQueries` | `1000` | Maximum regular `Query` calls deferred while a transaction is active. |
+| `MaxTransactionQueries` | `1000` | Maximum statements accepted by `QueueQuery` in one transaction. |
+| `TransactionTimeout` | `60` | Maximum transaction duration in seconds; `0` disables it. |
 
-Changing `UsePrefix` can make DDIDB target different tables. Check or migrate existing table names before enabling it.
+**Important:** MySQL automatic reconnection is always enabled in 1.2.0. The legacy options `AutoReconnect` and `MaxReconnectAttempts` are ignored. Reconnection uses `ReconnectBaseDelay`, `ReconnectMaxDelay`, and `ReconnectJitter`.
 
-## Queries and parameters
+`UsePrefix`, `StrictIdentifiers`, and `RequireWhereForWrites` are opt-in to avoid changing legacy table names or query behavior unexpectedly. Review existing table names before enabling prefixes.
 
-Use `?` placeholders for values. DDIDB validates the parameter list and safely escapes supported values for the selected backend. This is a portable placeholder API, not a server-side prepared-statement API.
+## Multiple connections
+
+Version 1.2.0 can manage multiple isolated connections. Each named connection has its own driver handle, state, query queues, transaction state, reconnect lifecycle, and diagnostics.
+
+The default connection remains available through the familiar `DDIDB:Initialize(...)` API.
 
 ```lua
-local steamID = 'STEAM_0:1:123456'
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Query failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
+-- Create an independent connection named "analytics".
+local analytics, started = DDIDB:Connect('analytics', {
+    Enable = true,
+    Host = '127.0.0.1',
+    Port = 3306,
+    User = 'analytics_user',
+    Password = 'CHANGE_ME',
+    Database = 'analytics',
+    FallbackToSQLite = false
+})
+
+if (not analytics or not started) then
+    ErrorNoHalt('[MyAddon] Could not start analytics connection\n')
+    return
 end
 
-DDIDB:Query('SELECT id, name, credits FROM players WHERE steamid = ?', { steamID }, function(data)
-    if (not data.status) then
+analytics:WaitForConnection(function(connected)
+    if (not connected) then
+        ErrorNoHalt('[MyAddon] Analytics database is unavailable\n')
         return
     end
 
-    for _, row in ipairs(data.results) do
-        print(row.id, row.name, row.credits)
-    end
-end, onError)
+    analytics:Query('SELECT 1', nil, function(result)
+        print('[MyAddon] Analytics connection is ready:', result.status)
+    end)
+end, 30)
 ```
 
-Parameters are a dense, one-based Lua array. Supported values are strings, finite numbers, booleans, and `DDIDB.NULL` for SQL `NULL`. Do not put `nil` in the parameter array; Lua removes that slot. The number of `?` placeholders must match the number of parameters.
+Connection manager methods:
+
+```lua
+local connection = DDIDB:GetConnection('analytics')
+local diagnostics = DDIDB:GetConnections()
+
+-- Disconnect and remove a named connection.
+DDIDB:Disconnect('analytics')
+```
+
+Notes:
+
+- `DDIDB:Connect(name, config)` returns `connection, initialized`.
+- The name `default` is reserved for `DDIDB:Initialize(config)`.
+- An existing name is never replaced implicitly. Disconnect it before reusing the name.
+- `DDIDB:GetConnection()` or `DDIDB:GetConnection('default')` returns the default connection.
+- `DDIDB:GetConnections()` returns diagnostic snapshots keyed by connection name.
+- `DDIDB:Disconnect(name)` removes only that named connection.
+- A connection object exposes the same query, CRUD, transaction, state, and diagnostic methods as the default facade.
+
+## Queries and parameters
+
+Use `?` placeholders for **values**:
 
 ```lua
 local steamID = 'STEAM_0:1:123456'
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Database operation failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
 
+DDIDB:Query('SELECT id, name, credits FROM players WHERE steamid = ?', { steamID }, function(result)
+    for _, row in ipairs(result.results or { }) do
+        print(row.id, row.name, row.credits)
+    end
+end, function(message, errorCode)
+    ErrorNoHalt('[MyAddon] Query failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
+end)
+```
+
+Supported parameter values:
+
+- Strings
+- Finite numbers
+- Booleans (`true` becomes `1`, `false` becomes `0`)
+- `DDIDB.NULL` for SQL `NULL`
+
+Parameters must be a dense, one-based Lua array. Do not use `nil` as an array value. The number of `?` placeholders must match the number of parameters.
+
+This is a portable placeholder-substitution API. It is **not** a server-side prepared-statement API. DDIDB escapes string values for the active backend before inserting them into the query.
+
+Placeholders are for values, not SQL identifiers. Table names, column names, and SQL structure must come from trusted code.
+
+```lua
 DDIDB:Query('UPDATE players SET name = ?, credits = ? WHERE steamid = ?', { 'New Name', 250, steamID }, function(result)
-    print('Updated:', result.status)
-end, onError)
+    print('Rows changed:', result.affected)
+end, onDatabaseError)
 
 DDIDB:Insert('players', {
     steamid = steamID,
     name = DDIDB.NULL,
     credits = 0
 }, function(result)
-    print('Inserted:', result.status)
-end, onError)
+    print('Inserted row ID:', result.lastID)
+end, onDatabaseError)
 ```
 
-The placeholder processor ignores `?` inside quoted strings and SQL comments. Use placeholders for values, not identifiers: table and column names must be part of the trusted query structure.
+### Query result format
 
-### Query result
-
-Successful `Query`, `Insert`, `Update`, `Delete`, and `Select` callbacks receive a result table:
+Successful query callbacks receive a result table:
 
 ```lua
 {
     status = true,
     affected = 1,
     lastID = 42,
-    results = { ... }
+    results = { }
 }
 ```
 
-`results` contains rows for queries that return rows and is empty for statements that do not. `lastID` is the inserted row ID where the backend provides it; otherwise it is `0`. `affected` is the number of affected rows where available.
+- `status`: whether the operation succeeded.
+- `affected`: affected row count where the backend provides it.
+- `lastID`: inserted row ID where available; otherwise `0`.
+- `results`: returned rows, or an empty table for statements that do not return rows.
 
-The API uses callbacks for both backends. MySQL callbacks run after the driver completes the query; SQLite callbacks may run immediately.
+SQLite callbacks may run immediately. MySQL callbacks run when the driver completes the operation. Write code that does not depend on callback timing.
 
-## CRUD examples
+## CRUD helpers
 
-### Insert a row
+### Insert
 
 ```lua
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Insert failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
-
-local steamID = 'STEAM_0:1:123456'
 DDIDB:Insert('players', {
     steamid = steamID,
     name = 'Example Player',
     credits = 100
 }, function(result)
-    if result.status then
-        print('New row ID:', result.lastID)
-    end
-end, onError)
+    print('Inserted:', result.status, result.lastID)
+end, onDatabaseError)
 ```
 
-### Select rows
-
-Pass `nil` for `columns` to select every column. The `whereParams` values correspond to the placeholders in `whereClause`.
+### Select
 
 ```lua
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Select failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
-
-DDIDB:Select('players', { 'id', 'name', 'credits' }, 'credits >= ?', { 100 }, 'credits DESC', 20, function(data)
-    for _, row in ipairs(data.results or { }) do
+DDIDB:Select('players', { 'id', 'name', 'credits' }, 'credits >= ?', { 100 }, 'credits DESC', 20, function(result)
+    for _, row in ipairs(result.results or { }) do
         print(row.name, row.credits)
     end
-end, onError)
+end, onDatabaseError)
 ```
 
-### Update or delete rows
+Pass `nil` for `columns` to select all columns. The `whereParams` array supplies values for placeholders in `whereClause`.
+
+### Update and delete
 
 ```lua
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Write failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
-
-local steamID = 'STEAM_0:1:123456'
-DDIDB:Update('players', { credits = 250 }, 'steamid = ?', { steamID }, function(result)
-    print('Update complete:', result.status)
-end, onError)
+DDIDB:Update('players', {
+    credits = 250
+}, 'steamid = ?', { steamID }, function(result)
+    print('Updated rows:', result.affected)
+end, onDatabaseError)
 
 DDIDB:Delete('players', 'steamid = ?', { steamID }, function(result)
-    print('Delete complete:', result.status)
-end, onError)
+    print('Deleted rows:', result.affected)
+end, onDatabaseError)
 ```
 
-An empty `WHERE` is allowed by default and can update or delete every row. DDIDB logs a warning for such writes. Set `RequireWhereForWrites = true` to reject them.
+An empty `WHERE` is allowed by default and can affect every row. DDIDB logs a warning for such writes. Set `RequireWhereForWrites = true` to reject `Update` and `Delete` calls without a non-empty `WHERE`.
 
 ### Count and find by ID
 
-`Count` returns `{ status, count }`. `FindByID` passes one row to its callback, or `nil` when no row matches.
-
 ```lua
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Lookup failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
-
 DDIDB:Count('players', 'credits >= ?', { 100 }, function(result)
     print('Matching players:', result.count)
-end, onError)
+end, onDatabaseError)
 
 DDIDB:FindByID('players', 42, 'id', function(row)
     if row then
-        print('Found:', row.name)
+        print('Found player:', row.name)
     end
-end, onError)
+end, onDatabaseError)
 ```
 
-## Table helpers
+`Count` calls back with `{ status, count }`. `FindByID` calls back with one row or `nil`.
 
-`TableExists` calls back with a boolean. `CreateTable` and `AddColumn` call back with `true` or `false`.
+## Table helpers
 
 ```lua
 DDIDB:TableExists('players', function(exists)
     print(exists and 'Players table exists' or 'Players table is missing')
+end)
+
+DDIDB:CreateTable('players', [[
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    steamid VARCHAR(32) NOT NULL UNIQUE,
+    name VARCHAR(64) NOT NULL
+]], function(success)
+    print('Table created or already exists:', success)
 end)
 
 DDIDB:AddColumn('players', 'last_seen', 'INTEGER NOT NULL DEFAULT 0', function(success)
@@ -278,109 +396,173 @@ DDIDB:AddColumn('players', 'last_seen', 'INTEGER NOT NULL DEFAULT 0', function(s
 end)
 ```
 
-For SQLite, `CreateTable` converts an inline `INTEGER PRIMARY KEY AUTO_INCREMENT` column to SQLite's `INTEGER PRIMARY KEY AUTOINCREMENT`. The conversion requires that inline integer primary key form. `AddColumn` does not support adding an `AUTO_INCREMENT` column on SQLite.
+`TableExists` calls back with a boolean. `CreateTable` and `AddColumn` call back with `true` or `false`.
 
-This DDIDB 1.1.0 source does not provide a `DDIDB.Migration` API. The older README's migration examples are not part of this build; use `CreateTable` and `AddColumn` for simple setup, or implement versioned migrations in the owning addon.
+For SQLite, `CreateTable` converts the supported inline `INTEGER PRIMARY KEY AUTO_INCREMENT` form to SQLite's `INTEGER PRIMARY KEY AUTOINCREMENT`. `AddColumn` cannot add an `AUTO_INCREMENT` column on SQLite.
 
 ## Transactions
 
-Use `BeginTransaction`, add statements with `QueueQuery`, then commit or roll back. The commit callback receives `(success, results)`; on success, `results` contains one result per queued query.
+Use `BeginTransaction`, add statements with `QueueQuery`, then commit or roll back.
 
 ```lua
-local function onError(message, errorCode)
-    ErrorNoHalt('[MyAddon] Transaction query failed (' .. tostring(errorCode) .. '): ' .. message .. '\n')
-end
-
 local senderSteamID = 'STEAM_0:1:123456'
 local recipientSteamID = 'STEAM_0:1:654321'
-local started = DDIDB:BeginTransaction()
-if (not started) then
+
+if (not DDIDB:BeginTransaction()) then
     return
 end
 
-DDIDB:QueueQuery('UPDATE players SET credits = credits - ? WHERE steamid = ?', { 50, senderSteamID }, nil, onError)
-DDIDB:QueueQuery('UPDATE players SET credits = credits + ? WHERE steamid = ?', { 50, recipientSteamID }, nil, onError)
+DDIDB:QueueQuery('UPDATE players SET credits = credits - ? WHERE steamid = ?', { 50, senderSteamID }, nil, onDatabaseError)
+DDIDB:QueueQuery('UPDATE players SET credits = credits + ? WHERE steamid = ?', { 50, recipientSteamID }, nil, onDatabaseError)
 
 DDIDB:CommitTransaction(function(success, results)
     if success then
-        print('Transfer committed:', #results, 'queries')
+        print('Transfer committed. Executed queries:', results and #results or 0)
     else
-        print('Transfer rolled back')
+        print('Transfer failed and was rolled back.')
     end
 end)
 ```
 
-```lua
-DDIDB:RollbackTransaction()
-```
-
-Only queries sent through `QueueQuery` are included in the transaction. A regular `DDIDB:Query` made while a transaction is open is deferred until that transaction finishes. `QueueQuery` runs directly through `Query` when no transaction is active. The optional rollback callback is a transaction finalizer and receives `false`, since the transaction was not committed.
-
-## Prefixes and strict validation
-
-When `UsePrefix = true`, a configured prefix is added to table names passed to helper methods:
+To roll back manually:
 
 ```lua
--- Prefix = 'myaddon_', UsePrefix = true
-DDIDB:TableName('players') -- 'myaddon_players'
-
-local steamID = 'STEAM_0:1:123456'
-DDIDB:Select('players', nil, 'steamid = ?', { steamID }, nil, 1, function(data)
-    print('Rows returned:', #data.results)
+DDIDB:RollbackTransaction(function(success)
+    print('Transaction committed:', success)
 end)
 ```
 
-`StrictIdentifiers = true` validates identifiers in table names, selected columns, `ORDER BY`, and `WHERE` clauses. In strict mode, use simple identifiers and parameter placeholders; raw SQL expressions, comments, quoted literals, and SQL functions in `WHERE` are rejected.
+Only statements sent through `QueueQuery` are included in the active transaction. A regular `DDIDB:Query` made while a transaction is active is deferred until that transaction finishes. `QueueQuery` runs directly through `Query` when no transaction is active.
+
+If a queued statement fails, DDIDB attempts to roll back the transaction. The transaction finalizer receives `(success, results)`. A rollback finalizer receives `false`.
+
+## Prefixes and strict validation
+
+```lua
+DDIDB:Initialize({
+    Enable = false,
+    Prefix = 'myaddon_',
+    UsePrefix = true,
+    StrictIdentifiers = true,
+    RequireWhereForWrites = true
+})
+
+print(DDIDB:TableName('players')) -- myaddon_players
+```
+
+When `UsePrefix = true`, the prefix is applied by table helper methods. It is not a general SQL parser and does not rewrite arbitrary SQL passed to `Query`.
+
+When `StrictIdentifiers = true`, DDIDB validates table and column identifiers, selected columns, `ORDER BY`, and `WHERE` expressions in the helper methods. Strict `WHERE` mode accepts simple identifiers, supported operators, keywords, and `?` placeholders; SQL functions, comments, quoted literals, and SQL structure keywords are rejected.
+
+Enable these options deliberately and test existing queries before deploying them.
 
 ## Connection state and diagnostics
 
 ```lua
-print(DDIDB:IsConnected())
-print(DDIDB:GetState())  -- e.g. READY, CONNECTING, RECONNECTING
-print(DDIDB:GetDriver()) -- sqlite, mysqloo, or tmysql4
-print(DDIDB:IsMySQL())
+print('Connected:', DDIDB:IsConnected())
+print('State:', DDIDB:GetState())
+print('Driver:', DDIDB:GetDriver())
+print('MySQL:', DDIDB:IsMySQL())
+
+PrintTable(DDIDB:GetDiagnostics())
+PrintTable(DDIDB:GetConnections())
 ```
 
-Set `Debug = true` to enable DDIDB logs. Query errors include a code, backend, driver, query kind, and failure stage. Debug mode may also report a normalized error category such as `SQL_SYNTAX_ERROR` or `TABLE_NOT_FOUND`. SQL text, parameter values, and raw driver error messages are intentionally omitted from these diagnostics.
+Possible connection states include:
 
-The error callback for supported query methods receives `(message, errorCode)`. Always handle failures in that callback when the caller needs to react to them.
+- `DISCONNECTED`
+- `CONNECTING`
+- `READY`
+- `RECONNECTING`
 
-`RawQuery` is for advanced use with trusted, static SQL only. It does not accept a parameter list; use `Query` or `QueueQuery` with placeholders whenever a query includes values.
+`GetDriver()` returns `sqlite`, `mysqloo`, or `tmysql4`.
+
+`GetDiagnostics()` returns a snapshot containing the connection state, initialization status, backend, selected driver, initialization count, and last caller of `Initialize()`.
+
+Set `Debug = true` to enable verbose logs. Query diagnostics include a normalized error code, backend, driver, query kind, and failure stage. SQL text and parameter values are intentionally redacted.
+
+The query error callback receives `(message, errorCode)`. Use it when the addon needs to react to a failed query.
+
+## Shutdown
+
+A named connection can be explicitly shut down and removed:
+
+```lua
+DDIDB:Disconnect('analytics')
+```
+
+The default connection cannot be removed from the manager. It can be reconfigured with `DDIDB:Initialize(config)`. A connection object also exposes `connection:Shutdown()`.
+
+## Migration from 1.1.0 to 1.2.0
+
+- Replace the old core file with the 1.2.0 `ddidb.lua`.
+- Existing default-connection calls such as `DDIDB:Initialize`, `DDIDB:Query`, `DDIDB:Insert`, and the other query helpers remain available.
+- Multiple named connections are new in 1.2.0: use `DDIDB:Connect(name, config)` and keep the returned connection object.
+- `AutoReconnect` and `MaxReconnectAttempts` are legacy options and are ignored. Automatic MySQL reconnection is now always enabled; configure its delays with `ReconnectBaseDelay`, `ReconnectMaxDelay`, and `ReconnectJitter`.
+- Do not assume that a missing MySQL driver and a failed MySQL network connection have the same fallback behavior. `FallbackToSQLite` applies only when no supported driver can be loaded.
+- Prefixing and strict validation remain disabled by default, preserving the previous default behavior.
+
+### Migration helper module
+
+The core `ddidb.lua` file does not define `DDIDB.Migration`. The repository's separate `migration.lua` file is an optional extension and must be included separately if you intend to use its migration API. Do not assume that loading `ddidb.lua` alone registers `DDIDB.Migration`.
 
 ## API reference
 
-### Connection
+### Manager
 
-- `DDIDB:Initialize(config)` — select and initialize the backend.
-- `DDIDB:IsConnected()` — whether the selected backend is ready.
-- `DDIDB:GetState()` — current connection state.
-- `DDIDB:GetDriver()` — `sqlite`, `mysqloo`, or `tmysql4`.
-- `DDIDB:IsMySQL()` — whether MySQL is the selected backend.
-- `DDIDB:WaitForConnection(callback, timeout)` — wait for readiness; callback receives a boolean.
-- `DDIDB:TableName(name)` — resolve a table name, including the optional prefix.
-- `DDIDB:Escape(value)` — escape a string for the active backend; prefer placeholders in normal queries.
+| Method | Description |
+|---|---|
+| `DDIDB:Connect(name, config)` | Create and initialize an isolated named connection. Returns `connection, initialized`. |
+| `DDIDB:GetConnection(name)` | Get a named connection; omitted name returns the default connection. |
+| `DDIDB:GetConnections()` | Return diagnostic snapshots for all registered connections. |
+| `DDIDB:Disconnect(name)` | Shut down and remove a named connection. |
+
+### Connection and compatibility facade
+
+| Method | Description |
+|---|---|
+| `:Initialize(config)` | Initialize or reconfigure this connection. |
+| `:IsConnected()` | Check whether the connection is ready. |
+| `:GetState()` | Get the current connection state. |
+| `:GetDriver()` | Get the selected backend/driver. |
+| `:GetDiagnostics()` | Get a diagnostic snapshot. |
+| `:WaitForConnection(callback, timeout)` | Wait for readiness; callback receives a boolean. |
+| `:IsMySQL()` | Check whether MySQL is selected. |
+| `:TableName(name)` | Resolve a table name and optional prefix. |
+| `:Escape(value)` | Escape a string for the active backend; prefer placeholders. |
+| `:Shutdown()` | Shut down this connection object. |
 
 ### Queries and table helpers
 
-- `DDIDB:Query(sql, params, callback, errorCallback)`
-- `DDIDB:RawQuery(sql, callback, errorCallback)` — advanced; static SQL only.
-- `DDIDB:TableExists(name, callback)`
-- `DDIDB:CreateTable(name, schema, callback)`
-- `DDIDB:AddColumn(tableName, columnName, columnDef, callback)`
-- `DDIDB:Insert(tableName, data, callback, errorCallback)`
-- `DDIDB:Update(tableName, data, whereClause, whereParams, callback, errorCallback)`
-- `DDIDB:Delete(tableName, whereClause, whereParams, callback, errorCallback)`
-- `DDIDB:Select(tableName, columns, whereClause, whereParams, orderBy, limit, callback, errorCallback)`
-- `DDIDB:Count(tableName, whereClause, whereParams, callback, errorCallback)`
-- `DDIDB:FindByID(tableName, id, idColumn, callback, errorCallback)`
+| Method | Signature |
+|---|---|
+| `:Query` | `:Query(sql, params, callback, errorCallback)` |
+| `:RawQuery` | `:RawQuery(sql, callback, errorCallback)` |
+| `:TableExists` | `:TableExists(name, callback)` |
+| `:CreateTable` | `:CreateTable(name, schema, callback)` |
+| `:AddColumn` | `:AddColumn(tableName, columnName, columnDef, callback)` |
+| `:Insert` | `:Insert(tableName, data, callback, errorCallback)` |
+| `:Update` | `:Update(tableName, data, whereClause, whereParams, callback, errorCallback)` |
+| `:Delete` | `:Delete(tableName, whereClause, whereParams, callback, errorCallback)` |
+| `:Select` | `:Select(tableName, columns, whereClause, whereParams, orderBy, limit, callback, errorCallback)` |
+| `:Count` | `:Count(tableName, whereClause, whereParams, callback, errorCallback)` |
+| `:FindByID` | `:FindByID(tableName, id, idColumn, callback, errorCallback)` |
 
 ### Transactions
 
-- `DDIDB:BeginTransaction()`
-- `DDIDB:QueueQuery(sql, params, callback, errorCallback)`
-- `DDIDB:CommitTransaction(callback)`
-- `DDIDB:RollbackTransaction(callback)`
+| Method | Description |
+|---|---|
+| `:BeginTransaction()` | Start a transaction. |
+| `:QueueQuery(sql, params, callback, errorCallback)` | Add a query to the active transaction. |
+| `:CommitTransaction(callback)` | Execute queued queries and commit; callback receives `(success, results)`. |
+| `:RollbackTransaction(callback)` | Roll back the active transaction. |
 
----
+`RawQuery` is retained for compatibility, but in 1.2.0 it delegates to `Query` without parameters. Use it only for trusted static SQL. Use `Query` with placeholders for queries containing values.
 
-Distributed under the MIT License. See `LICENSE` for details.
+## Examples
+
+See [`examples.lua`](examples.lua) for copyable server-side examples, including SQLite initialization, CRUD operations, transactions, named connections, and diagnostics.
+
+## License
+
+Distributed under the MIT License. See [LICENSE](LICENSE).
