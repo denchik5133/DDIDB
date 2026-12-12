@@ -1,7 +1,7 @@
 /***
  *   @script        DDIDB - Migration Module
  *   @author        DDI Scripts
- *   @version       1.0.0
+ *   @version       1.2.0
  *   @description   Database migration system for DDIDB.
  *   @license       MIT License
  *   @notes         For feature requests or contributions, please open an issue on GitHub.
@@ -10,9 +10,9 @@
 
 
 -- Initialize the Migration module
-DDIDB.Migration = DDIDB.Migration or {}
-DDIDB.Migration.Migrations = DDIDB.Migration.Migrations or {}
-DDIDB.Migration.Applied = DDIDB.Migration.Applied or {}
+DDIDB.Migration = DDIDB.Migration or { }
+DDIDB.Migration.Migrations = DDIDB.Migration.Migrations or { }
+DDIDB.Migration.Applied = DDIDB.Migration.Applied or { }
 
 -- Local variables
 local migrations = DDIDB.Migration.Migrations
@@ -31,7 +31,7 @@ local function initMigrationSystem(callback)
         if success then
             -- Load applied migrations
             DDIDB:Select(migrationTableName, { 'name', 'version' }, nil, nil, 'version ASC', nil, function(data)
-                appliedMigrations = {}
+                appliedMigrations = { }
                 
                 if data.results then
                     for _, migration in ipairs(data.results) do
@@ -40,16 +40,20 @@ local function initMigrationSystem(callback)
                 end
                 
                 DDIDB.Migration.Applied = appliedMigrations
-                if callback then callback(true) end
+                if callback then
+                    callback(true)
+                end
             end)
         else
-            if callback then callback(false) end
+            if callback then
+                callback(false)
+            end
         end
     end)
 end
 
 -- Migration class
-local Migration = {}
+local Migration = { }
 Migration.__index = Migration
 
 -- Create a new migration
@@ -114,7 +118,9 @@ function DDIDB.Migration:Register(migration)
     table.insert(migrations, migration)
     
     -- Sort migrations by version
-    table.sort(migrations, function(a, b) return a.version < b.version end)
+    table.sort(migrations, function(a, b)
+        return a.version < b.version
+    end)
     
     return true
 end
@@ -135,27 +141,23 @@ end
 -- Check if all migrations have been applied
 function DDIDB.Migration:IsUpToDate()
     local currentVersion = self:GetCurrentVersion()
-    
     for _, migration in ipairs(migrations) do
         if (migration.version > currentVersion) then
             return false
         end
     end
-    
     return true
 end
 
 -- Get pending migrations
 local function getPendingMigrations()
-    local pending = {}
+    local pending = { }
     local currentVersion = DDIDB.Migration:GetCurrentVersion()
-    
     for _, migration in ipairs(migrations) do
         if (migration.version > currentVersion and not appliedMigrations[migration.name]) then
             table.insert(pending, migration)
         end
     end
-    
     return pending
 end
 
@@ -205,10 +207,8 @@ local function runMigration(migration, callback)
     
     -- Start a transaction
     DDIDB:BeginTransaction()
-    
     -- Set up a success flag
     local success = true
-    
     -- Execute the up function
     local migrationResult = pcall(function()
         migration.up()
@@ -260,10 +260,8 @@ local function rollbackMigration(migration, callback)
     
     -- Start a transaction
     DDIDB:BeginTransaction()
-    
     -- Set up a success flag
     local success = true
-    
     -- Execute the down function
     local migrationResult = pcall(function()
         migration.down()
@@ -326,7 +324,7 @@ function DDIDB.Migration:RunAll(callback)
         
         local completedCount = 0
         local allSuccess = true
-        local errors = {}
+        local errors = { }
         
         -- Run each migration in sequence
         local function runNext(index)
@@ -345,7 +343,6 @@ function DDIDB.Migration:RunAll(callback)
                 if (not success) then
                     allSuccess = false
                     table.insert(errors, message or 'Unknown error in migration "' .. migration.name .. '"')
-                    
                     -- Stop on first error
                     if callback then
                         callback(false, table.concat(errors, '\n'))
@@ -406,12 +403,14 @@ function DDIDB.Migration:RollbackTo(version, callback)
     -- Initialize the migration system first
     initMigrationSystem(function(initSuccess)
         if (not initSuccess) then
-            if callback then callback(false, 'Failed to initialize migration system') end
+            if callback then
+                callback(false, 'Failed to initialize migration system')
+            end
             return
         end
         
         -- Get applied migrations in reverse order
-        local appliedList = {}
+        local appliedList = { }
         for _, migration in ipairs(migrations) do
             if (appliedMigrations[migration.name] and migration.version > version) then
                 table.insert(appliedList, migration)
@@ -419,7 +418,9 @@ function DDIDB.Migration:RollbackTo(version, callback)
         end
         
         -- Sort by version descending
-        table.sort(appliedList, function(a, b) return a.version > b.version end)
+        table.sort(appliedList, function(a, b)
+            return a.version > b.version
+        end)
         
         if (#appliedList == 0) then
             if callback then
@@ -430,7 +431,7 @@ function DDIDB.Migration:RollbackTo(version, callback)
         
         local completedCount = 0
         local allSuccess = true
-        local errors = {}
+        local errors = { }
         
         -- Roll back each migration in sequence
         local function rollbackNext(index)
@@ -442,14 +443,13 @@ function DDIDB.Migration:RollbackTo(version, callback)
             end
             
             local migration = appliedList[index]
-            
             rollbackMigration(migration, function(success, message)
                 completedCount = completedCount + 1
                 
                 if (not success) then
                     allSuccess = false
                     table.insert(errors, message or 'Unknown error in rollback "' .. migration.name .. '"')
-                    
+                
                     -- Stop on first error
                     if callback then
                         callback(false, table.concat(errors, '\n'))
@@ -477,8 +477,8 @@ function DDIDB.Migration:GetStatus()
     local status = {
         current_version = self:GetCurrentVersion(),
         is_up_to_date = self:IsUpToDate(),
-        applied = {},
-        pending = {}
+        applied = { },
+        pending = { }
     }
     
     -- Get applied migrations
@@ -497,10 +497,14 @@ function DDIDB.Migration:GetStatus()
     end
     
     -- Sort applied migrations by version
-    table.sort(status.applied, function(a, b) return a.version < b.version end)
+    table.sort(status.applied, function(a, b)
+        return a.version < b.version
+    end)
     
     -- Sort pending migrations by version
-    table.sort(status.pending, function(a, b) return a.version < b.version end)
+    table.sort(status.pending, function(a, b)
+        return a.version < b.version
+    end)
     
     return status
 end
